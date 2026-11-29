@@ -1856,7 +1856,8 @@ compiled program (`jaxfit/batch.py`, `run_batch`); `numpyro-nuts` and
   vmapped at a time, the rest one after the other inside the program. Every
   bin keeps its own step size and mass matrix. The log-likelihoods of the
   draws are computed in the batch too.
-- Default `batch` (`default_batch`): all bins on a GPU, 1 on a CPU. NUTS
+- Default `batch` (`default_batch`): all bins on a GPU (capped at 32 on
+  2026-11-29 after the V100 benchmark, 5.17), 1 on a CPU. NUTS
   trees differ in size, and vmapped lanes move in lockstep, each iteration
   costing the largest tree of all lanes; on a CPU the lanes are computed one
   after the other, so vmapping bins only adds that cost.
@@ -2115,6 +2116,85 @@ the same time: 1877 / 1864 / 1654 s.
     after the draws are fetched. The Phase 5 numpyro times were wall
     times, so they are unaffected.
 
+### 5.17 JAX backend: GPU benchmark results (2026-11-29)
+
+**Setup**
+- **GPU:** the user's DTU LSF job on a Tesla V100-SXM2-32GB, with
+  `jax[cuda12]` (CUDA 13 dropped Volta; driver 580 runs CUDA 12). Job: 1
+  GPU, 4 cores booked on a 32-core node.
+- **Runs:** the full default benchmark; a 256-bin spectrum (batch 32 and
+  256); and `JAX_PLATFORMS=cpu --quick` on the same node. jwstark 0.0.4,
+  jax 0.12.1.
+- **Files:** `/Volumes/Jayshil SSD/Codes/jstark_bench/jstark_jax_benchmark/`.
+- **Mac comparison:** the same full settings on the M4 Pro (14 cores),
+  without the 1024-wide gradient, and with the spectrum at 8 bins x 1000
+  points, batch 1 and 8, plus `nproc=4`.
+- All fits converged: R-hat <= 1.014, no failed bins, 9 divergences in
+  4000 GPU draws.
+
+**Gradient** (log density + gradient, ms per call)
+
+| points x width | M4 Pro CPU | cluster CPU (4 cores) | V100 |
+|---|---|---|---|
+| 1e3 x 1   | 0.27 | 0.77 | 0.21 |
+| 1e4 x 1   | 1.07 | 3.47 | 0.33 |
+| 1e5 x 1   | 7.6  | -    | 1.8  |
+| 1e3 x 128 | 11.1 | 52.5 | 1.8  |
+| 1e5 x 128 | 1908 | -    | 479  |
+
+Best throughput, in data points per second:
+- V100: 5-7e7, reached at about 1e5 points per call. Above about 1e6
+  points x width it drops to 2-3e7.
+- M4 Pro: 1.2e7.
+- Cluster CPU: 3e6.
+
+A single small call on the GPU is overhead-bound: 0.21 ms for 1e3 points
+and 0.33 ms for 1e4. Compiling the 1e4-1e5 point x 16-1024 vmaps took
+44-69 s.
+
+**White-light fit** (5000 points, 1000 + 1000 steps, 4 chains)
+
+| sampler | M4 Pro | V100 |
+|---|---|---|
+| blackjax-nuts | 189 s, 9.2 ESS/s | 70 s, 25.5 ESS/s |
+| numpyro-nuts  | 193 s, 6.7 ESS/s | 60 s, 26.0 ESS/s |
+
+The GPU is 2.7-3.9x faster per effective sample.
+
+**Spectrum** (1000 points per bin, blackjax-nuts, s per bin of wall time)
+
+| run | per bin | warmup | sampling |
+|---|---|---|---|
+| M4 Pro, 8 bins, batch 1    | 38.3 | 21.5 | 15.1 |
+| M4 Pro, 8 bins, batch 8    | 45.1 | 24.5 | 19.1 |
+| M4 Pro, 8 bins, nproc=4    | 19.1 | -    | -    |
+| V100, 64 bins, batch 1     | 23.6 | 12.2 | 8.3  |
+| V100, 64 bins, batch 8     | 17.8 | 9.1  | 5.8  |
+| V100, 64 bins, batch 64    | 16.3 | 8.6  | 4.7  |
+| V100, 256 bins, batch 32   | 12.6 | 7.5  | 2.5  |
+| V100, 256 bins, batch 256  | 14.0 | 7.9  | 3.3  |
+
+- Batching on the GPU is only 1.45x (64 bins) to 1.9x (256 bins, batch 32)
+  faster than batch 1, although the batched gradient alone is 15x more
+  efficient (14 against 214 us per evaluation at 1e3 points). The vmapped
+  NUTS lanes run in lockstep to the deepest tree, and warmup (7.5-8.6 s per
+  bin) barely shrinks. batch 256 is 10% slower than batch 32.
+- About 2 s per bin on the GPU falls outside start + warmup + sampling
+  (1 s on the Mac). Probably the saved median models (500 draws) and file
+  writes on the cluster file system; not investigated.
+- The best GPU result is 1.5x the M4 Pro with nproc=4. The cluster CPU
+  node is 3x slower than the M4 Pro.
+
+**Conclusions**
+- The GPU is worth it for long light curves (1e4-1e5 points or more) and
+  large joint fits.
+- For spectra of short bins, it is only about as fast as a laptop with
+  nproc=4.
+- Done (user, 2026-11-29): the GPU default batch is capped at 32
+  (`batch.GPU_BATCH`; was all bins). Test: `test_default_batch_cap`.
+- Not done (possible follow-ups): fewer warmup steps in batched runs; find
+  the 2 s per bin overhead.
+
 ## 6. Open issues and next steps
 
 - [x] Phase 2: `SpectroscopicFit` (per bin, all datasets covering it,
@@ -2168,8 +2248,11 @@ the same time: 1877 / 1864 / 1654 s.
       light-travel delay, `blackjax-nss`; plots through the model
       interface; batched NUTS over spectroscopic bins); Phase 5 (real-data
       validation, `nproc > 1` for JAX) 2026-11-28; Phase 6 (docs, GPU
-      benchmark script, 5.16) 2026-11-28, in review. Next: run the benchmark on
-      a GPU (user).
+      benchmark script, 5.16) 2026-11-28, in review. GPU benchmark run on
+      a V100 (5.17, 2026-11-29). It helps long light curves (white-light
+      fit 2.7-3.9x the M4 Pro). Spectra: 12.6-16 s per bin vs 19 s with
+      nproc=4 on the Mac. GPU default batch capped at 32 (2026-11-29).
+      Open: the ~2 s per bin overhead (not pursued).
 - [ ] GJ 3929 b depths (5.3) likely biased by dynesty rwalk on the ramp
       timescale degeneracy (5.15): refit (rslice / NUTS) or narrow the
       ramp tau prior; user decision. Pinned (2026-11-28): Laplace marginal

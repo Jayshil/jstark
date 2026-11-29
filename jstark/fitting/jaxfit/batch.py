@@ -6,8 +6,8 @@ differ in their data, prior ranges and fixed values. Here they are sampled
 together: one compiled log density takes the data, prior hyperparameters and
 fixed values of a fit as arguments, and blackjax's NUTS (window adaptation
 and sampling, chains vmapped) is mapped over the fits inside one compiled
-program, ``batch`` fits vmapped at a time (:func:`default_batch`: all on a
-GPU, 1 on a CPU). Each fit keeps its own step size and mass matrix.
+program, ``batch`` fits vmapped at a time (:func:`default_batch`: up to 32
+on a GPU, 1 on a CPU). Each fit keeps its own step size and mass matrix.
 
 * Fits are grouped by :func:`structure` (everything the compiled function
   bakes in); each group is one compiled run.
@@ -104,15 +104,21 @@ def _take(tree, i):
     return jax.tree_util.tree_map(lambda a: a[i], tree)
 
 
+GPU_BATCH = 32      # default fits vmapped at once on a GPU/TPU
+
+
 def default_batch(nfits):
-    """Fits vmapped at once by default: all on a GPU/TPU (lanes run in parallel), 1 on a CPU.
+    """Fits vmapped at once by default: up to :data:`GPU_BATCH` (32) on a GPU/TPU, 1 on a CPU.
 
     NUTS trees differ in size from draw to draw, and vmapped chains move in
     lockstep, each iteration costing the largest tree of all lanes. On a CPU
     the lanes are computed one after the other, so vmapping fits only adds
     that cost (8 bins x 4 chains: 1.9 times slower); there the fits run one
-    after the other inside one compiled program instead (one compilation)."""
-    return nfits if jax.default_backend() not in ('cpu',) else 1
+    after the other inside one compiled program instead (one compilation).
+    On a GPU the lanes run in parallel, but the more lanes, the larger the
+    largest tree: on a V100, 256 bins of 1000 points took 12.6 s per bin
+    with 32 at once and 14.0 s with all 256 (fitting_notes §5.17)."""
+    return min(nfits, GPU_BATCH) if jax.default_backend() not in ('cpu',) else 1
 
 
 def run_batch(models, sampler='blackjax-nuts', batch=None, **options):
@@ -128,7 +134,8 @@ def run_batch(models, sampler='blackjax-nuts', batch=None, **options):
         ``'blackjax-nuts'`` (the only batched sampler).
     batch : int or None
         Fits vmapped at once within a structure (``jax.lax.map`` batch
-        size); default :func:`default_batch` (all on a GPU, 1 on a CPU).
+        size); default :func:`default_batch` (up to 32 on a GPU, 1 on a
+        CPU).
     **options
         The options of :func:`~jstark.fitting.jaxfit.run_sampler` for
         blackjax-nuts (``chain_method`` is ignored: chains are vmapped).

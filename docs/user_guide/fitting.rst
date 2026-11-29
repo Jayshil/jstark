@@ -681,12 +681,14 @@ re-run, as with juliet.
 
     spec = sf.run(sampler='blackjax-nuts')               # one process
     spec = sf.run(sampler='blackjax-nuts', nproc=4)      # CPU: 4 worker processes
-    spec = sf.run(sampler='blackjax-nuts', batch=64)     # GPU: 64 bins at once
+    spec = sf.run(sampler='blackjax-nuts', batch=64)     # GPU: 64 bins at once (default 32)
 
 With ``blackjax-nuts`` all bins with the same model (datasets, parameters
 and prior types) share one compiled program, and each bin gets its own
 adaptation. ``batch`` is the number of bins vmapped at once. The default
-is all bins on a GPU, where they run in parallel, and 1 on a CPU: vmapped
+is 32 on a GPU, where they run in parallel. More bins at once were slower
+there (see the GPU benchmark below), because every NUTS iteration waits
+for the longest tree among all the chains. The default is 1 on a CPU: vmapped
 NUTS chains wait for the longest tree, so on a CPU the bins are faster one
 after the other inside the compiled program. One JAX process keeps only
 about 3 CPU cores busy, so on a CPU use ``nproc`` of 2-4 (each worker needs
@@ -704,8 +706,8 @@ for the saved median models.
   within ~8%).
 * Speed: about the same as 8-process dynesty for one fit (faster for small
   fits, up to 1.6x slower for 40 parameters), on about a third of the CPU.
-  An R = 100 spectrum ran faster with dynesty's 8 processes. GPUs are
-  untested so far; see the benchmark below.
+  An R = 100 spectrum ran faster with dynesty's 8 processes. For GPU
+  timings, see the GPU benchmark below.
 
 **Limitations.**
 
@@ -740,4 +742,23 @@ noise), so nothing has to be downloaded, and times three things:
 
 The timings, the device and the package versions are printed and saved to
 ``jstark_jax_benchmark/benchmark_<backend>.json``. Consumer GPUs are much
-slower in double precision than data-centre GPUs (A100, H100).
+slower in double precision than data-centre GPUs (V100, A100, H100).
+
+**Measured results:** an NVIDIA V100 against a 14-core Apple M4 Pro CPU.
+Default settings: 4 chains, 1000 warmup steps and 1000 draws per chain.
+
+* One log density and gradient: about the same for 1000 points (0.21 vs
+  0.27 ms) and 4x faster on the GPU for 1e5 points (1.8 vs 7.6 ms). The GPU
+  reaches full use at about 1e5 points per call (one long light curve, or
+  vmapped short ones), at about 7e7 points per second, 6x the CPU.
+* A 5000-point white-light fit: 70 s against 189 s (``blackjax-nuts``) and
+  60 s against 193 s (``numpyro-nuts``).
+* Spectra with 1000 points per bin: 12.6-16 s per bin on the GPU with
+  ``batch`` 32-64, against 19 s per bin on the CPU with ``nproc=4``. On the
+  GPU, batching is only 1.5-1.9x faster than ``batch=1``, because vmapped
+  chains wait for the longest tree. ``batch=256`` was 10% slower than
+  ``batch=32``.
+
+A GPU therefore helps most with long light curves (1e4 points or more) and
+large joint fits. For spectra of short light curves, a laptop CPU with
+``nproc=4`` is nearly as fast.

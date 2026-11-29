@@ -398,10 +398,12 @@ class SpectroscopicFit:
             With a JAX sampler a given ``nsamples`` is also the sampler's
             number of draws (per chain for NUTS; default 1000).
         batch : int or None
-            ``'blackjax-nuts'``: bins vmapped at once (default: all on a GPU,
-            where they run in parallel; 1 on a CPU, where vmapped NUTS
-            chains wait for the longest tree and bins are faster one after
-            the other inside the compiled program).
+            ``'blackjax-nuts'``: bins vmapped at once (default: up to 32 on
+            a GPU, where they run in parallel; more bins at once were slower,
+            because every iteration waits for the longest NUTS tree of all
+            chains; 1 on a CPU, where vmapped chains only add that wait and
+            bins are faster one after the other inside the compiled
+            program).
         **fit_kwargs
             Passed to ``juliet.load.fit`` (e.g. ``n_live_points``, ``dlogz``,
             ``bound``). In parallel runs dynesty's progress output is off
