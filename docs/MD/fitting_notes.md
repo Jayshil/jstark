@@ -2195,6 +2195,199 @@ The GPU is 2.7-3.9x faster per effective sample.
 - Not done (possible follow-ups): fewer warmup steps in batched runs; find
   the 2 s per bin overhead.
 
+### 5.18 blackjax-nss lnZ bias, Step 1: exact toys and seeds (2026-11-29)
+
+Scripts and logs: `scratchpad/nss_toys/` (`toys.py`, `real_seeds.py`,
+`real_seeds_1e5.py`). Every NSS run uses 400 live points and the production
+`run_sampler(..., 'blackjax-nss')` path.
+
+**Reference re-checked** (`nsscheck/is_robust.py`): importance sampling
+from the NUTS posterior.
+- 5 proposals: Gaussian; t with df 3-10 and scales 1.5-4; a defensive
+  mixture with a 5x wider t. 2 seeds each, 4e5 draws each.
+- Result 1316.889-1316.916, with ESS 6e3-2e4, the largest weight <= 0.25%
+  and PSIS Pareto k <= 0.27.
+- It uses the same log density NSS samples, so it holds to ~0.03 nats.
+
+**Toys with exact lnZ** (linear-Gaussian):
+- They copy the test problem: n = 200, error 354 ppm, the priors of p, b, a
+  (uniform) and mflux (normal), and the NUTS widths and correlations (up to
+  -0.85).
+- The jitter adds in quadrature, as `sigma_w` does.
+- lnZ: a Gaussian integral (with the box probability), plus quadrature
+  over log sigma. Checked by importance sampling within 0.001.
+
+| case | NSS - exact (10 seeds) | NSS scatter | NSS quoted err | dynesty - exact (5 seeds) |
+|---|---|---|---|---|
+| A: no jitter | -0.08 +- 0.05 | 0.15 | 0.21 | -0.11 (scatter 0.17) |
+| B: jitter LU(0.1, 1e5) | -0.14 +- 0.11 | 0.34 | 0.21 | +0.09 (0.35) |
+| C: jitter LU(1, 1e3) | +0.08 +- 0.09 | 0.28 | 0.21 | -0.04 (0.25) |
+
+**Real test problem** (5-parameter transit, 10 seeds; reference
+importance sampling with 2 proposals):
+
+| sigma_w prior | reference | NSS - reference | scatter | quoted err |
+|---|---|---|---|---|
+| LU(0.1, 1e4), the default since 2026-11-28 | 1317.08 | +0.01 +- 0.13 | 0.41 | 0.22 |
+| fixed (0) | 1317.71 | +0.04 +- 0.05 | 0.15 | 0.21 |
+| LU(0.1, 1e5), the old default | 1316.90 | **-0.89 +- 0.12** | 0.36 | 0.23 |
+
+**Findings**
+- The bias is real (7 sigma), but it needs both the nonlinear transit
+  model and a jitter prior reaching 1e5 ppm.
+- With the current default prior there is none. The linear toy with the
+  same prior has none either.
+- This refutes the first hypothesis: the long flat logistic tail at small
+  sigma_w is present in toy B and in the 1e4 case, which are both
+  unbiased.
+- The suspect is the early stage of the run, sigma_w ~ 1e4-1e5 ppm (1-10%
+  of the flux). There no transit is detectable, so p, b and a fill their
+  boxes, and the constrained region is broad and non-Gaussian.
+- The old 2026-11-27 results (-1.35 / -1.45) were made with the old
+  default.
+- The quoted errors understate the run-to-run scatter by 1.6-1.9x when
+  `sigma_w` is free. Without jitter they are slightly too large.
+
+**Step 2 (2026-11-29): where the run loses mass** (`step2.py`, `step2b.py`)
+
+Setup:
+- The production NSS loop, re-run with every step recorded: 400 live, 40
+  replaced per step, 5 x ndim = 25 slice steps.
+- True prior volumes X(L*) from 4e6 prior draws, valid down to
+  ln X = -9.2.
+- Insertion indices of the new points among the surviving live points.
+
+Results:
+- The integrator is fine. blackjax's lnZ equals an independent
+  expected-volume estimate from the same dead points within 0.002 (5
+  seeds).
+- LU(0.1, 1e5), 5 seeds, lnZ -0.82. NSS ln X(L*) minus the truth stays
+  within +-0.03 down to ln X = -5 (live median sigma_w ~ 7e3 ppm). It then
+  drifts: -0.08 (4.5e3 ppm), -0.14 (2.2e3), -0.29 +- 0.06 at ln X = -8.7
+  (1.65e3). So mass is lost while the 1% transit is being detected (live
+  sigma_w ~ 1e3-5e3 ppm), and the loss continues past the reach of the
+  prior draws.
+- Insertion test: clean except at live sigma_w 300-1000 ppm (mean rank
+  0.519 +- 0.005, KS p = 0.001).
+
+| case | lnZ - reference | ln X error at ln X = -8 |
+|---|---|---|
+| LU(0.1, 1e5), 25 steps | -0.82 (5 seeds) | -0.14 |
+| LU(0.1, 1e4), 25 steps | +0.15 +- 0.07 (5; +0.01 +- 0.13 over 10 other seeds) | **+0.14 +- 0.03** |
+| LU(1e3, 1e5), 25 steps (reference 1155.85) | +0.06 +- 0.08 | +0.02 +- 0.02 |
+| LU(0.1, 1e5), 100 steps (20 x ndim) | -0.28 +- 0.22 | -0.12 +- 0.06 |
+| LU(0.1, 1e5), 500 steps (100 x ndim) | **+0.05 +- 0.01** (3 seeds) | -0.02 +- 0.07 |
+
+Cause:
+- The slice steps do not mix well enough. With 100 x ndim the bias and the
+  volume error go away, at 16x the run time (280 s against 17 s).
+- The current default is not truly unbiased. Its volume estimate is wrong
+  in the same stage, but with the opposite sign (+0.14), so its lnZ came
+  out near the reference.
+- It needs the plateau at small sigma_w (LU(1e3, 1e5) is fine) together
+  with the nonlinear transit (linear toy B is fine).
+- Interpretation, not tested: in that stage the constrained region is a
+  funnel in (log sigma_w, p, b, a). It is narrow near the sigma_w cutoff and
+  wide on the long plateau below the noise, where most live points sit. The
+  transit shape changes along the funnel, so hit-and-run directions from
+  one live-point covariance mix slowly.
+- In the linear toy the parameter region keeps its shape along sigma and
+  only changes size, so the same directions work.
+
+**Stage 1 (2026-11-29): exact lnZ of the transit problem by grid integration.**
+The user asked for exact references in place of importance sampling (IS) and
+for a test of every sampler against them: blackjax-nss; dynesty static and
+dynamic, each with rwalk and rslice; NUTS + IS. Plan: Stage 2 runs the
+samplers on this problem. Stage 3a runs analytic toys at 5-40 parameters
+(funnel with a plateau, twisted Gaussian, mixture). Stage 3b, a
+100-parameter toy, is deferred (20-80 h). Report:
+https://claude.ai/artifact/97ucw92rxpf3sfC8fwYPR3
+
+The grid integration involves no sampler:
+- The sigma_w integral is a dense 1D sum: the errors are constant, so lnL
+  depends only on the residual sum of squares.
+- b uses Gauss-Legendre nodes over its whole prior [0, 0.9]. A 4D Gaussian
+  box failed on the b -> 0 logit tail.
+- (z_p, z_a, z_mflux) use a whitened 3D trapezoid grid at each b node, from
+  an optimiser fit.
+
+The reduced likelihood matches jstark's to 4e-8. Five grids plus a halved
+sigma_w spacing agree to 2e-5. Each prior takes about 7.5 min.
+
+| jitter prior | grid lnZ | IS - grid | batman - JAX lnZ |
+| --- | --- | --- | --- |
+| LU(0.1, 1e5) | 1316.9055 | -0.006 | -6e-5 |
+| LU(0.1, 1e4) | 1317.0878 | -0.008 | -6e-5 |
+| LU(1e3, 1e5) | 1155.8517 | -0.005 | -5e-6 |
+
+- The IS references were right (slightly low, as Jensen's inequality
+  implies), so the Step 1-2 conclusions stand. Rescored against the grid,
+  NSS at 25 steps with LU(0.1, 1e5) is -0.89 +- 0.12.
+- The batman - JAX offset comes from the exact identity
+  ln E_post[exp(lnL_b - lnL_J)]. Running dynesty on the JAX likelihood is
+  therefore equivalent to running it through juliet.
+- The funnel was confirmed by exact draws from the constrained prior (8e6
+  prior draws above thresholds). At ln X -6 to -8 the region is a wide blob
+  at sigma_w 2-5e3 ppm (p 0.07-0.14) joined to a thin needle at
+  p = 0.100 +- 0.001 that runs down the plateau to 0.1 ppm. The posterior
+  lies entirely in the needle. Short chains with blob-sized steps fill the
+  needle poorly. The causal link is still to be tested with the Stage 3a toy.
+- Scripts are in the session scratchpad: `nss_toys/stage1_grid.py`,
+  `stage1b.py`, `funnel.py`; report figures in `lnz_report/figs.py`.
+
+**Stage 2 (2026-11-30): every sampler vs the exact lnZ** (5 seeds; 140 runs;
+`nss_toys/stage2.py`, `lnzlib.py`, `stage2.jsonl`).
+- NUTS + IS: +0.001 +- 0.003 (LU 1e5), -0.004 +- 0.005 (LU 1e4). Scatter
+  0.01, Pareto k <= 0.27, 37 s.
+- dynesty `unif` (independent draws; the control): -0.03 +- 0.07 and
+  -0.11 +- 0.09. Scatter 0.16-0.19 against a quoted 0.35, so the bias comes
+  from building new points with short MCMC chains.
+- dynesty rwalk and rslice with juliet's settings (500 live, multi):
+  - static and dynamic give nearly the same lnZ per seed;
+  - default steps: mean -0.3 to -0.56, scatter 0.63-1.02 nats;
+  - 4x steps: mean -0.1 to -0.36, scatter 0.39-0.57;
+  - quoted error 0.35 (static) or 0.12 (dynamic).
+- Per seed: the volume errors are identical across methods while
+  ln X >= -5 (shared prior draws). rwalk and rslice then amplify that
+  fluctuation in the needle stage, to +-0.4 at ln X -9.5 and about +-1 at
+  the end; unif stays within +-0.25.
+- NSS with 500 live points:
+  - 5 x ndim: -0.57 +- 0.37 (scatter 0.82) and -0.22 +- 0.17 (0.39);
+  - 20 / 50 / 100 x ndim: -0.27 / -0.24 / -0.14 (LU 1e5) and
+    +0.01 / -0.10 / -0.18 (LU 1e4), with scatter 0.11-0.23, about the
+    quoted 0.20.
+  - An early ln X offset of about -0.05 at ln X -1 to -2 is the same for
+    every step count (shared initial live points), so it may be a seed
+    fluctuation. Unresolved.
+- dynesty got the NumPy batman likelihood (5 us per call against JAX's
+  218 us; lnZ offset 6e-5).
+
+**Stage 3a (2026-11-30): analytic toys at 5/11/20/40 parameters**
+(`nss_toys/toys3a.py`, `stage3a.py`, `stage3a.jsonl`; 84 runs). Only seed 0
+finished before the 7 h limit (dynesty needle runs took 12-57 min at d >= 20);
+banana d = 40 has only NSS x5, mixture d = 40 nothing. Single runs, so
+differences < ~1 nat between settings are not significant.
+- Needle (blob + needle, LU(0.1, 1e5) jitter; exact = radial x sigma integral):
+  - d <= 20: NSS x5 -0.5..-0.9, x25 -0.17..-0.30; dynesty rwalk/rslice
+    (static and dynamic) -0.4..-1.2; unif (d = 5) -3.2 (ellipsoids clipping
+    the needle? unchecked).
+  - d = 40: every nested sampler -406..-409 with quoted 0.25-0.5. They found
+    only the blob: the blob-only lnZ is 669.8, they got 670.3-672.2. The
+    needle (20 transit-like directions at once) is never seeded. Harsher than
+    a real multi-sector fit (many small needles, not one 20-D one).
+  - NUTS+IS exact at all d (-0.009..+0.003, Pareto k 0.24-0.46), incl. d = 40.
+- Banana (twisted Gaussians, U(-10, 10)):
+  - NUTS+IS +0.01 (d 5), -1.9 (d 11), -74 (d 20); flagged every time
+    (Pareto k 19 / 60, ESS 1, proposals disagree by 4 / 47).
+  - Nested samplers within ~+-1 up to d 20, except dynesty rslice -4.7 at d 20.
+    NSS x5 at d 40: +2.7.
+- Mixture (0.7/0.3 modes 30 sigma apart, U(-5, 5)):
+  - NUTS+IS -0.354 = ln 0.7 at every d: misses the minor mode; silent
+    (Pareto k < 0.3, proposals agree).
+  - NSS within 0.5; dynesty +1.0..+1.7 at d 20 (all methods; cause unchecked).
+- Conclusion: no method is right everywhere, and they fail in different
+  places; comparing NS with NUTS+IS (plus Pareto k) tells which to doubt.
+
 ## 6. Open issues and next steps
 
 - [x] Phase 2: `SpectroscopicFit` (per bin, all datasets covering it,
@@ -2294,7 +2487,27 @@ The GPU is 2.7-3.9x faster per effective sample.
       prior-dominated `sigma_w` direction; the quoted errors understate the
       run-to-run scatter (~0.5 nats) in every case. The 11-parameter check of
       5.12 agreed. Pinned by the user (2026-11-27): investigate later; do not
-      trust NSS evidences until then.
+      trust NSS evidences until then. Reference re-checked 2026-11-29
+      (`nsscheck/is_robust.py`): 5 proposals (Gaussian, t with df 3-10 and
+      scales 1.5-4, a defensive mixture with a 5x wider t), 2 seeds each,
+      4e5 draws each: 1316.889-1316.916, ESS 6e3-2e4, max weight <= 0.25%,
+      PSIS Pareto k <= 0.27. It is the same log density NSS samples, so the
+      reference holds to ~0.03 nats. The sigma_w posterior runs to the
+      0.1 ppm prior edge (median 2.2 ppm), a ~6-unit flat logistic tail in z.
+      Step 1 (5.18, 2026-11-29): exact linear toys unbiased; real problem
+      unbiased with the current LU(0.1, 1e4) default (+0.01 +- 0.13), biased
+      with LU(0.1, 1e5) (-0.89 +- 0.12); quoted errors 1.6-1.9x too small
+      with free sigma_w. Step 2 (5.18): integrator fine; mass lost while the
+      transit is detected (live sigma_w ~1e3-5e3 ppm); too few slice steps
+      (100 x ndim removes it, 16x slower; the 1e4 default errs +0.14 in ln X
+      there). Stage 1 (5.18): exact grid lnZ confirms the IS references (to
+      0.008) and the bias; the constrained region is a blob plus a thin needle.
+      Stage 2 (5.18): NUTS+IS exact (0.005); dynesty rwalk/rslice (juliet
+      defaults, static and dynamic) scatter 0.6-1.0 nats, mean -0.3 to -0.6;
+      unif unbiased; NSS >= 20 x ndim within -0.3..0. Stage 3a (5.18, seed 0
+      only): at d = 40 every NS run missed the needle (-407, quoted 0.3-0.5)
+      while NUTS+IS was exact; NUTS+IS fails on bananas (flagged by Pareto k)
+      and silently misses a minor mode (ln 0.7). Stage 4 (fix choice) next.
 - [ ] radvel 1.5.0 NumPy Kepler solver stops after one iteration (juliet's
       eccentric RVs off by up to ~3e-3 K at e = 0.7; 5.12): report upstream.
 - [ ] dynesty evidences 2.4-8.5 nats low on an 11-parameter transit with a
