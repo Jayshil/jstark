@@ -38,10 +38,12 @@ Instrument        Modes
 NIRSpec BOTS      PRISM, G395H, G395M, G235H, G235M
 NIRISS            SOSS (orders 1 and 2, extracted jointly)
 NIRCam            long-wave grism (GRISMR): F444W, F322W2
-MIRI              LRS slitless, F1500W imaging
+MIRI              LRS slitless, F1500W imaging, MRS (in development)
 ================  =============================================
 
 G235H and G235M are supported but have not yet been tested on real data.
+MIRI MRS (integral field) support is in development: reduction and
+slice-by-slice extraction work, validation on HD 189733 b is ongoing.
 
 What jstark does differently
 ----------------------------

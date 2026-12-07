@@ -30,7 +30,7 @@ The defaults follow typical choices in the published literature:
 * Dark-current subtraction is skipped for NIRSpec and NIRCam (dark current
   is negligible and the reference files add noise), and applied for
   NIRISS/SOSS and MIRI.
-* MIRI: as in the official TSO pipeline, ``emicorr`` (390 Hz EMI),
+* MIRI (LRS, MRS and imaging): as in the official TSO pipeline, ``emicorr`` (390 Hz EMI),
   ``lastframe`` and ``reset`` are applied, and ``firstframe``, ``rscd`` and
   ``refpix`` are skipped; no group-level background subtraction. The ramp
   fit uses every group left usable (from group 1). ``rscd`` would flag the
@@ -249,6 +249,19 @@ def _miri_lrs():
         notes='MIRI LRS slitless (SLITLESSPRISM). Dispersion is along the y-axis.')
 
 
+def _miri_mrs():
+    return ModeConfig(
+        name='MIRI/MRS', instrument='MIRI', dispersion_axis=0, onef_axis='row',
+        per_amplifier=False, recipe=_miri_recipe(),
+        trace_mask={'method': 'threshold', 'nsigma': 3., 'pad': 2, 'min_pixels': 10},
+        nint_window=11,
+        notes='MIRI MRS (IFU). Each detector holds two channels (MIRIFUSHORT: 1 and 2, '
+              'MIRIFULONG: 3 and 4) of 21 / 17 / 16 / 12 slices; the dispersion runs along the '
+              'y-axis of every slice. Slices are mapped by Stage 2 (SLICE extension, from the '
+              'CRDS regions file); the TSO recipe is the same as for the other MIRI modes '
+              '(CRDS jwst_miri_pars-detector1pipeline_0012).')
+
+
 def _miri_imaging(filt):
     return ModeConfig(
         name=f'MIRI/{filt}', instrument='MIRI', spectroscopic=False, dispersion_axis=None,
@@ -267,6 +280,7 @@ _SUPPORTED = {
     'NIRCam/F444W': lambda: _nircam('F444W'),
     'NIRCam/F322W2': lambda: _nircam('F322W2'),
     'MIRI/LRS': _miri_lrs,
+    'MIRI/MRS': _miri_mrs,
     'MIRI/F1500W': lambda: _miri_imaging('F1500W'),
 }
 
@@ -300,6 +314,8 @@ def identify_mode(header):
         return f'NIRCam/{filt}'
     if instrument == 'MIRI' and exp_type.startswith('MIR_LRS'):
         return 'MIRI/LRS'
+    if instrument == 'MIRI' and exp_type == 'MIR_MRS':
+        return 'MIRI/MRS'
     if instrument == 'MIRI' and exp_type == 'MIR_IMAGE':
         return f'MIRI/{filt}'
     raise ValueError(f'Unsupported mode: INSTRUME={instrument}, EXP_TYPE={exp_type}, FILTER={filt}.')

@@ -59,6 +59,25 @@ any array ``(nint,)`` or ``(nint, k)``, or with ``per_channel=True`` an
 array ``(nint, nchan)`` with one column per channel (``bin`` averages it
 over the summed channels, weighted by their flux).
 
+``transit_free_regressor(name, planet, times=None)`` adds ``<name>fast``:
+the regressor without a fitted smooth trend (quadratic in time plus an
+exponential ramp) and without its transit-shaped part. Use it for
+regressors that respond to the star's brightness and so follow the
+transit. The example is MIRI MRS, where the PSF width ``ds`` of the
+brightest slice narrows in transit (the brighter-fatter effect). Used
+as it is, ``ds`` removes several hundred ppm of transit depth.
+``dsfast`` keeps only its fast part, which tracks pointing and focus. In
+HD 189733 b MRS data it cut the white-light jitter by 19-26% in three of
+the four channels, with unchanged depths. The planet model comes from a first white-light fit
+without it::
+
+    bb = BroadbandFit(lcs, priors=pri, out_folder='white', linear={'CH1': ['time', 'dy']})
+    bb.fit()
+    r = bb.residuals('CH1', components=True)
+    info = lcs['CH1'].transit_free_regressor('ds', r['planet'], times=r['t'])
+    info['coef'], info['err']        # change of ds per unit relative flux drop
+    # refit with linear={'CH1': ['time', 'dy', 'dsfast']}
+
 Built-in regressors: ``time`` (days from the middle of the dataset),
 ``time2``, ``time3`` and ``phase4`` (three indicator columns for
 integrations 1, 2 and 3 modulo 4: the NIRCam fast-frame-reset pattern).

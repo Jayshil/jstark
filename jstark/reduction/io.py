@@ -98,6 +98,12 @@ def select_exposure(exposures, exposure=None, verbose=True, nints=None):
             h = fits.getheader(flist[0], 0)
             nints[key] = h.get('NINTS', 0)
     key = max(nints, key=nints.get)
+    tied = [k for k in exposures if nints[k] == nints[key]]
+    if len(tied) > 1:
+        # e.g. the two MIRI MRS detectors, or NIRSpec NRS1 / NRS2 of one exposure
+        warnings.warn(f'{len(tied)} exposures have the most integrations ({nints[key]}): '
+                      f'{", ".join(tied)}. Using {key}; pass exposure=... (e.g. the detector '
+                      f'name) to choose.')
     if verbose:
         others = ', '.join(f'{k} (NINTS={nints[k]})' for k in exposures if k != key)
         print(f'Several exposures found; using {key} (NINTS={nints[key]}). Ignored: {others}. '

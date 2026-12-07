@@ -5,7 +5,8 @@ from scipy import ndimage
 from .robust import clipped_median, mad_sigma, nanmedian
 
 __all__ = ['quick_signal_image', 'trace_mask_threshold', 'trace_mask_centroid',
-           'build_trace_mask', 'ensure_min_background', 'amplifier_bounds']
+           'build_trace_mask', 'build_trace_mask_slices', 'ensure_min_background',
+           'amplifier_bounds']
 
 
 def quick_signal_image(data, groupdq=None, max_ints=200):
@@ -206,6 +207,40 @@ def build_trace_mask(image, dispersion_axis=1, method='threshold', valid=None, *
         m2 = trace_mask_centroid(image, dispersion_axis, valid=valid, **_kw(trace_mask_centroid))[0]
         return m1 | m2
     raise ValueError(f'Unknown trace-mask method {method}.')
+
+
+def build_trace_mask_slices(image, slices, dispersion_axis=0, method='threshold', valid=None,
+                            **kwargs):
+    """Trace mask of an integral-field detector (MIRI MRS), one channel at a time.
+
+    Each channel (``abs(slices) // 100``) is masked separately with
+    :func:`build_trace_mask`, using only pixels inside its slices: rows run
+    across both channels of a detector and across the gaps between slices,
+    whose levels differ (e.g. the thermal background of channel 4). The
+    dilation of the mask never leaves the slices.
+
+    Parameters
+    ----------
+    image : ndarray
+        2D source image.
+    slices : ndarray
+        Slice map (``100 * channel + slice``, 0 outside the slices), e.g. the
+        ``SLICE`` extension of the Stage 2 wavelength file.
+
+    Returns
+    -------
+    ndarray
+        Boolean mask, ``True`` on the source.
+    """
+    sid = np.abs(np.asarray(slices))
+    inside = sid > 0
+    ok = inside if valid is None else inside & valid
+    mask = np.zeros(sid.shape, bool)
+    for ch in np.unique(sid[inside] // 100):
+        sel = ok & (sid // 100 == ch)
+        mask |= build_trace_mask(image, dispersion_axis, method=method, valid=sel, **kwargs) & \
+            (sid // 100 == ch)
+    return mask
 
 
 def ensure_min_background(bkg_mask, image, axis, min_pixels=4, valid=None):

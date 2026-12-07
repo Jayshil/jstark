@@ -27,7 +27,7 @@ from scipy import ndimage
 
 from .instruments import BAD_DQ_FLAGS, identify_mode, get_mode_config
 from .io import find_exposures, select_exposure, read_int_times, output_filename
-from .masks import build_trace_mask, ensure_min_background
+from .masks import build_trace_mask, build_trace_mask_slices, ensure_min_background
 from .onef import group_background
 from .products import (ProductStore, content_id, differences, input_exposures, loaded_message,
                        plain)
@@ -40,7 +40,21 @@ _HEADER_KEYS = ('TARGPROP', 'TARGNAME', 'INSTRUME', 'DETECTOR', 'EXP_TYPE', 'FIL
                 'PUPIL', 'SUBARRAY', 'READPATT', 'NGROUPS', 'NINTS', 'NFRAMES', 'GROUPGAP',
                 'TFRAME', 'TGROUP', 'EFFINTTM', 'EFFEXPTM', 'SUBSTRT1', 'SUBSTRT2', 'SUBSIZE1',
                 'SUBSIZE2', 'NOUTPUTS', 'PWCPOS', 'FXD_SLIT', 'PROGRAM', 'OBSERVTN', 'VISIT',
-                'EXPSTART', 'EXPEND', 'CAL_VER', 'CRDS_CTX')
+                'EXPSTART', 'EXPEND', 'CAL_VER', 'CRDS_CTX', 'CHANNEL', 'BAND')
+
+# Extra exposure-level maps of the Stage 2 wavelength file carried into the cleaning info file
+# (MIRI MRS: slice map and along-/across-slice coordinates), with their storage types.
+_MAP_DTYPES = {'SLICE': np.int16, 'ALPHA': np.float32, 'BETA': np.float32}
+
+
+def _maps_from_hdul(h):
+    return {n: np.asarray(h[n].data, _MAP_DTYPES[n]) for n in _MAP_DTYPES if n in h}
+
+
+def read_extra_maps(fname):
+    """Extra maps (``SLICE``, ``ALPHA``, ``BETA``) of a Stage 2 wavelength file, if present."""
+    with fits.open(fname) as h:
+        return _maps_from_hdul(h)
 
 
 def _dq_bitmask(flags):
@@ -844,7 +858,9 @@ class ExposureCleaner:
         self.seg_nint = (list(info['nint']) if info is not None else
                          [int(fits.getheader(f, 'SCI')['NAXIS3']) for f in self.files])
         self.seg_start = np.concatenate([[0], np.cumsum(self.seg_nint)[:-1]]).astype(int)
+        self.maps = {}
         if isinstance(wavelength, str):
+            self.maps = read_extra_maps(wavelength)
             wavelength = fits.getdata(wavelength, 'WAVELENGTH')
         self.wavelength = None if wavelength is None else np.asarray(wavelength)
         self.dq_flags = tuple(dq_flags)
@@ -937,6 +953,8 @@ class ExposureCleaner:
             self._info_wavelength = wl
             if self.wavelength is None:
                 self.wavelength = wl
+            if not self.maps:
+                self.maps = _maps_from_hdul(h)
             self._int_times_cache = {}
             if 'INT_TIMES' in h:
                 t = h['INT_TIMES'].data
@@ -1023,8 +1041,14 @@ class ExposureCleaner:
         mp = opts.pop('min_pixels', 4)
         method = opts.pop('method', 'threshold')
         valid = self.badpix == 1
-        self.trace_mask = build_trace_mask(self.median, self.dispersion_axis, method=method,
-                                           valid=valid, **opts)
+        if 'SLICE' in self.maps:              # integral field (MIRI MRS): inside the slices only
+            valid &= self.maps['SLICE'] != 0
+            self.trace_mask = build_trace_mask_slices(self.median, self.maps['SLICE'],
+                                                      self.dispersion_axis, method=method,
+                                                      valid=valid, **opts)
+        else:
+            self.trace_mask = build_trace_mask(self.median, self.dispersion_axis, method=method,
+                                               valid=valid, **opts)
         axis = 'row' if self.dispersion_axis == 0 else 'column'
         bkg = ~self.trace_mask & valid & np.isfinite(self.median)
         self.bkg_mask = ensure_min_background(bkg, self.median, axis, min_pixels=mp, valid=valid)
@@ -1307,6 +1331,9 @@ class ExposureCleaner:
                               ('WAVELENGTH', self.wavelength, np.float32)):
             if arr is not None:
                 hdus.append(fits.ImageHDU(np.asarray(arr, dtype=dt), name=name))
+        for name, arr in getattr(self, 'maps', {}).items():       # e.g. MIRI MRS SLICE / ALPHA / BETA
+            hdus.append(fits.ImageHDU(np.asarray(arr, dtype=_MAP_DTYPES.get(name, np.float32)),
+                                      name=name))
         # Stage 1 saturation map (first saturated group per pixel), for extraction
         if getattr(self, 'satmap', None) is None:
             self.satmap, self.sat_ngroups = find_saturation_map(
@@ -1386,6 +1413,7 @@ class ExposureCleaner:
             obj.trace_mask = None if 'TRACEMASK' not in h else get('TRACEMASK', bool)
             obj.bkg_mask = None if 'BKGMASK' not in h else get('BKGMASK', bool)
             obj.wavelength = get('WAVELENGTH', np.float32)
+            obj.maps = _maps_from_hdul(h)
             obj.satmap = get('SATMAP', np.int16)
             obj.sat_ngroups = h['SATMAP'].header.get('NGROUPS') if 'SATMAP' in h else None
             if obj.satmap is None:      # info files written before SATMAP existed

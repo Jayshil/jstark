@@ -7,8 +7,8 @@ photometry. It is modular: every step can be run on its own and every
 intermediate product can be inspected.
 
 Supported modes: NIRSpec BOTS (PRISM, G395H, G235H, G395M, G235M), NIRISS
-SOSS, NIRCam long-wave grism (F444W, F322W2), MIRI LRS (slitless) and MIRI
-imaging (F1500W).
+SOSS, NIRCam long-wave grism (F444W, F322W2), MIRI LRS (slitless), MIRI
+imaging (F1500W) and, in development, MIRI MRS (integral field).
 
 Overview
 --------
@@ -241,11 +241,20 @@ NIRCam F444W / F322W2     row, readout-time model with   side reference pixels u
                           a common mode across
                           amplifiers (background pixels
                           only)
-MIRI LRS / imaging        none                           emicorr, lastframe, reset,
+MIRI LRS / imaging / MRS  none                           emicorr, lastframe, reset,
                                                          dark; firstframe, rscd and
                                                          refpix skipped (as the
                                                          official TSO pipeline)
 ========================  =============================  ===========================
+
+MIRI MRS exposures have one file per detector (``MIRIFUSHORT``: channels 1
+and 2, ``MIRIFULONG``: channels 3 and 4) with the same number of
+integrations: choose one with ``Stage1(..., exposure='mirifushort')``. Stage 2
+then writes, besides the wavelength, the along-slice and across-slice sky
+coordinates (``ALPHA``, ``BETA``, arcsec) and the slice number (``SLICE``,
+``100 * channel + slice``, 0 in the gaps between slices) of every pixel; the
+cleaning uses the slice map for its masks and carries the maps to the
+extraction.
 
 Jump detection is ``temporal_jump`` (window 11 integrations, 10 sigma) for
 all modes; the standard ``jump`` step can be enabled instead with

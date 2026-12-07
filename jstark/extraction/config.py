@@ -13,10 +13,17 @@ Parameters are grouped by step:
     ``halfwidth`` of the centre-of-flux window, ``nknots`` of the spline
     describing the trace shape, ``clip``; ``reference='stage2'`` places the
     reference traces of the Stage 2 wavelength file (NIRISS/SOSS) with a
-    fitted polynomial correction of degree ``ref_order``.
+    fitted polynomial correction of degree ``ref_order``; ``reference='alpha'``
+    (MIRI/MRS) places the line ``alpha = alpha*`` of the along-slice
+    coordinate map in every slice the same way.
 ``background``
     ``method`` ('median', 'poly' or 'none'), ``inner`` / ``outer`` distance
-    from the traces, ``nsigma``, ``poly_order``, ``min_pixels``.
+    from the traces, ``nsigma``, ``poly_order``, ``min_pixels``. For
+    MIRI/MRS ``inner`` / ``outer`` are distances on the sky from the star, in
+    units of the PSF FWHM at each wavelength (``0.033 lambda + 0.106``
+    arcsec, Law et al. 2023), and the background region is every pixel of
+    the channel's slices beyond ``inner`` (``star_frac``: and outside every
+    slice holding more than that fraction of the star's light).
 ``psf``
     ``halfwidth`` of the profile window, ``oversample`` (knots per pixel
     across the trace), ``knot_col`` (knots along the dispersion; 0 = 1D
@@ -63,7 +70,11 @@ The values below were chosen from one-segment tests (see
 """
 import copy
 
-__all__ = ['DEFAULTS', 'MODE_DEFAULTS', 'get_defaults']
+__all__ = ['DEFAULTS', 'MODE_DEFAULTS', 'INDEPENDENT_ORDERS', 'get_defaults']
+
+# Modes whose "orders" never share pixels (MIRI/MRS: the slices of an IFU channel): each is
+# extracted on its own, without the joint multi-order (decontamination) machinery of SOSS.
+INDEPENDENT_ORDERS = {'MIRI/MRS'}
 
 DEFAULTS = {
     'columns': dict(columns=None, wavelength_range=None, snr_min=5., min_good_frac=0.5, gap=5),
@@ -106,6 +117,21 @@ MODE_DEFAULTS = {
         'background': dict(inner=10., min_pixels=10),
         'psf': dict(halfwidth=7., oversample=2., knot_col=15),
         'extract': dict(aperture=5.),
+    },
+    'MIRI/MRS': {
+        # orders = the slices holding the star (chosen from the median frame, see
+        # SpectralExtractor); one extractor per channel. The trace is the line alpha = alpha*
+        # of the Stage 2 along-slice map, shifted to the data. The profile is undersampled
+        # (~2 px above half maximum in channels 1-3): 2 knots per pixel are needed.
+        'orders': [],
+        'trace': dict(halfwidth=3., reference='alpha', ref_order=2),
+        # star_frac: also leave out every slice holding more than this fraction of the star's
+        # light (None: only the sky-distance cut; ch3 depth +60-120 ppm with 0.003, notes 6)
+        'background': dict(inner=3.5, outer=None, min_pixels=10, star_frac=None),
+        'psf': dict(halfwidth=6., oversample=2., knot_col=20),
+        # half-width 2 (~1-1.5 FWHM): 11-20% quieter white light than 4 in channels 1-3 of
+        # HD 189733 b V1; the PSF wings carry pointing noise (docs/MD/mrs_notes.md section 9)
+        'extract': dict(aperture=2.),
     },
 }
 

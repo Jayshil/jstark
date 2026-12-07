@@ -11,6 +11,9 @@ preserved for jstark's own spectral extraction:
 * NIRISS SOSS: PASTASOSS wavelength maps for all orders (these depend on the
   pupil-wheel position ``PWCPOS``); the trace positions are kept as well.
 * MIRI LRS: ``assign_wcs`` slitless WCS.
+* MIRI MRS: ``assign_wcs`` IFU WCS: wavelength, along-slice (``ALPHA``) and
+  across-slice (``BETA``) coordinates, and the slice map (``SLICE``,
+  ``100 * channel + slice``) from the CRDS ``regions`` file.
 * MIRI imaging: no wavelength map.
 
 Optional data-modifying steps (``flat_field``, ``photom``, ...) can be run
@@ -106,6 +109,56 @@ def _miri_lrs_wavelength(model):
     return lam, {'in_bbox': np.isfinite(lam_bb)}
 
 
+def _fill_along_rows(values, slices, order=1):
+    """Extend a map defined on the inner part of each slice to the slice's full footprint.
+
+    For every slice and detector row, a polynomial in x (``order``) is fitted
+    to the finite values and evaluated on the footprint pixels without one.
+    """
+    out = np.array(values, dtype=float, copy=True)
+    for s in np.unique(slices[slices != 0]):
+        rows, cols = np.where(slices == s)
+        for r in np.unique(rows):
+            xs = cols[rows == r]
+            v = out[r, xs]
+            ok = np.isfinite(v)
+            if ok.all() or ok.sum() < order + 2:
+                continue
+            c = np.polyfit(xs[ok], v[ok], order)
+            out[r, xs[~ok]] = np.polyval(c, xs[~ok])
+    return out
+
+
+def _miri_mrs_maps(model):
+    """MIRI MRS: wavelength, along-slice (alpha) and across-slice (beta) coordinates, slice map.
+
+    ``assign_wcs`` defines the coordinates on plane 7 of the CRDS ``regions``
+    file (the inner part of each slice). The slice map is plane 0 (the full
+    footprint, ``100 * channel + slice``; the file gives negative numbers in
+    the first and last ~130 rows, kept here), and wavelength and alpha are
+    extended to it row by row (linear in x). Beta is constant per slice.
+    """
+    from stdatamodels.jwst import datamodels
+    m = _call('assign_wcs', model)
+    x, y = _grid(m.data.shape)
+    alpha, beta, lam = (np.asarray(v, dtype=float) for v in
+                        m.meta.wcs.get_transform('detector', 'alpha_beta')(x, y))
+    in_bbox = np.isfinite(lam)
+    import crds
+    ref = crds.getreferences(m.get_crds_parameters(), reftypes=['regions'], observatory='jwst')
+    with datamodels.RegionsModel(ref['regions']) as r:
+        regions = np.asarray(r.regions)
+    slices = np.where(np.isfinite(regions[0]), regions[0], 0).astype(np.int16)
+    sid = np.abs(slices)
+    lam = _fill_along_rows(np.where(sid > 0, lam, np.nan), sid)
+    alpha = _fill_along_rows(np.where(sid > 0, alpha, np.nan), sid)
+    beta_s = np.full(beta.shape, np.nan)
+    for s in np.unique(sid[sid > 0]):
+        beta_s[sid == s] = np.nanmedian(beta[(sid == s) & in_bbox])
+    return lam, {'in_bbox': in_bbox, 'alpha': alpha, 'beta': beta_s, 'slice': slices,
+                 'channel': str(m.meta.instrument.channel), 'band': str(m.meta.instrument.band)}
+
+
 def wavelength_map(fname, mode=None):
     """Compute the 2D wavelength map (micron) of a rateints/rate file.
 
@@ -135,6 +188,8 @@ def wavelength_map(fname, mode=None):
         return _soss_wavelength(model)
     if mode == 'MIRI/LRS':
         return _miri_lrs_wavelength(model)
+    if mode == 'MIRI/MRS':
+        return _miri_mrs_maps(model)
     return None, {}
 
 
@@ -207,6 +262,14 @@ class Stage2:
         for key in ('in_slit', 'in_bbox'):
             if key in info:
                 hdus.append(fits.ImageHDU(info[key].astype(np.uint8), name=key.upper()))
+        for key in ('alpha', 'beta'):
+            if key in info:
+                hdus.append(fits.ImageHDU(np.asarray(info[key], np.float32), name=key.upper()))
+        if 'slice' in info:
+            hdus.append(fits.ImageHDU(np.asarray(info['slice'], np.int16), name='SLICE'))
+        for key in ('channel', 'band'):
+            if key in info:
+                hdus[0].header[key.upper()] = info[key]
         if 'traces' in info and info['traces'] is not None:
             for k, tr in enumerate(info['traces']):
                 tr = np.asarray(tr, dtype=float)
@@ -234,6 +297,14 @@ class Stage2:
             for key in ('in_slit', 'in_bbox'):
                 if key.upper() in h:
                     info[key] = np.asarray(h[key.upper()].data, bool)
+            for key in ('alpha', 'beta'):
+                if key.upper() in h:
+                    info[key] = np.asarray(h[key.upper()].data, np.float32)
+            if 'SLICE' in h:
+                info['slice'] = np.asarray(h['SLICE'].data, np.int16)
+            for key in ('channel', 'band'):
+                if key.upper() in h[0].header:
+                    info[key] = h[0].header[key.upper()]
             traces = [np.asarray(hdu.data, float) for hdu in h if hdu.name.startswith('TRACE_O')]
             if traces:
                 info['traces'] = traces

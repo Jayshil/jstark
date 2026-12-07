@@ -35,9 +35,10 @@ from ..reduction.products import (Check, ProductStore, content_id, differences, 
 from ..reduction.robust import mad_sigma
 from .background import background_region, estimate_background
 from .bspline import NormalSums
-from .config import get_defaults
+from .config import INDEPENDENT_ORDERS, get_defaults
 from .contamination import load_detection_image, find_sources
 from .extract import optimal, box, refine_shift
+from .ifu import ifu_fwhm, ifu_star_position
 from .metrics import p2p_noise, white_light
 from .psf import SplinePSF
 from .source import ExposureSource
@@ -59,24 +60,41 @@ class SpectralExtractor:
         Output directory (default: the directory of the cleaned files).
     orders : list of int or None
         Spectral orders (default: ``[1]``, or ``[1, 2]`` for NIRISS/SOSS).
+        MIRI/MRS: the slices (``100 * channel + slice``) to extract; by
+        default those holding at least ``slice_frac`` of the star's light.
     max_mem_gb : float
         Memory budget for one chunk of integrations.
+    channel : int or None
+        MIRI/MRS only: the IFU channel to extract (1 or 2 on MIRIFUSHORT,
+        3 or 4 on MIRIFULONG; default the first). Every slice of the channel
+        is an independent "order"; pixels outside the channel's slices are
+        never used. Products go to ``<outdir>/ch<channel>/``.
+    slice_frac : float
+        MIRI/MRS only: minimum fraction of the star's light (in the channel)
+        for a slice to be extracted when ``orders`` is not given.
     verbose : bool
     """
 
-    def __init__(self, info, outdir=None, orders=None, max_mem_gb=2., verbose=True):
+    def __init__(self, info, outdir=None, orders=None, max_mem_gb=2., verbose=True, channel=None,
+                 slice_frac=0.03):
         self.src = ExposureSource(info, max_mem_gb=max_mem_gb)
         if not self.src.config.spectroscopic:
             raise ValueError(f'{self.src.mode} is an imaging mode; use jstark.extraction.Photometry.')
         self.mode = self.src.mode
+        self.verbose = verbose
         self.params, default_orders = get_defaults(self.mode)
+        self.channel = None
+        if self.mode == 'MIRI/MRS':
+            default_orders = self._setup_ifu(channel, slice_frac)
+            outdir = os.path.join(outdir or self.src.outdir, f'ch{self.channel}')
+        elif channel is not None:
+            raise ValueError('channel= is for MIRI/MRS only.')
         self.orders = list(orders or default_orders)
         self.order_params = {o: {} for o in self.orders}
         self.outdir = outdir or self.src.outdir
         os.makedirs(self.outdir, exist_ok=True)
         wf = os.path.join(self.src.outdir, f'{self.src.exposure}_wavelength.fits')
         self.wavelength_file = wf if os.path.isfile(wf) else None
-        self.verbose = verbose
         self.log = StepLog(os.path.join(self.outdir, f'{self.src.exposure}_extract_log.json'))
         self.store = ProductStore(self.outdir, self.src.exposure)
         self._psf_record = None      # identifier and settings of the PSF in memory
@@ -106,6 +124,91 @@ class SpectralExtractor:
         if verbose:
             print(f'SpectralExtractor: {self.mode} | {self.src.exposure} | {self.src.nseg} segment(s), '
                   f'{self.src.nint} integrations | orders {self.orders}')
+
+    @property
+    def joint_orders(self):
+        """Whether the orders share pixels and are fitted jointly (NIRISS/SOSS)."""
+        return len(self.orders) > 1 and self.mode not in INDEPENDENT_ORDERS
+
+    # ------------------------------------------------------------------
+    # Integral field (MIRI/MRS)
+    # ------------------------------------------------------------------
+    def _setup_ifu(self, channel, slice_frac):
+        """Restrict the source to one IFU channel; locate the star; choose its slices.
+
+        Uses the ``SLICE``, ``ALPHA`` and ``BETA`` maps of the Stage 2
+        wavelength file (carried by the cleaning info file). Sets
+        :attr:`channel`, :attr:`slice_map` (channel slices only, 0 elsewhere),
+        :attr:`alpha`, :attr:`beta` (canonical orientation), the star position
+        :attr:`star` = ``(alpha*, beta*)`` in arcsec and :attr:`slice_flux`
+        (fraction of the star's light per slice). Returns the default orders.
+        """
+        src = self.src
+        maps = getattr(src.ec, 'maps', None) or {}
+        if not {'SLICE', 'ALPHA', 'BETA'} <= set(maps):
+            raise ValueError('MIRI/MRS extraction needs the SLICE, ALPHA and BETA maps of Stage 2: '
+                             'rerun Stage 2 and the cleaning with this version of jstark.')
+        sl = np.abs(src.canon(maps['SLICE']).astype(int))
+        chans = sorted(int(c) for c in np.unique(sl[sl > 0] // 100))
+        if channel is None:
+            channel = chans[0]
+            if self.verbose:
+                print(f'MIRI/MRS: channels {chans} on {src.header.get("DETECTOR", "this detector")}; '
+                      f'extracting channel {channel} (channel=... for another)')
+        if int(channel) not in chans:
+            raise ValueError(f'channel {channel} is not on this detector (channels {chans}).')
+        self.channel = int(channel)
+        self.slice_map = np.where(sl // 100 == self.channel, sl, 0)
+        self.alpha = src.canon(maps['ALPHA']).astype(float)
+        self.beta = src.canon(maps['BETA']).astype(float)
+        src.badpix = src.badpix & (self.slice_map > 0)
+        wl = src.wavelength if src.wavelength is not None and src.wavelength.ndim == 2 else None
+        self.star, self.slice_flux = ifu_star_position(src.median, src.badpix, self.slice_map,
+                                                       self.alpha, self.beta, wavelength=wl)
+        frac = self.slice_flux
+        orders = sorted((s for s, f in frac.items() if f >= slice_frac), key=lambda s: -frac[s])
+        if not orders:
+            raise ValueError(f'No slice of channel {self.channel} holds {slice_frac:.3f} of the '
+                             f'star\'s light ({frac}); lower slice_frac or give orders=[...].')
+        if self.verbose:
+            top = ', '.join(f'{s}: {frac[s]:.3f}' for s in sorted(frac, key=lambda s: -frac[s])[:7])
+            print(f'MIRI/MRS channel {self.channel}: star at alpha = {self.star[0]:+.3f}", beta = '
+                  f'{self.star[1]:+.3f}"; light per slice {top}; extracting {orders} '
+                  f'({sum(frac[s] for s in orders):.3f} of the light)')
+        return orders
+
+    def _alpha_traces(self, orders=None):
+        """Reference traces ``{slice: y(x)}``: where ``alpha = alpha*`` in each slice."""
+        nspat, nspec = self.src.shape
+        a0 = self.star[0]
+        out = {}
+        for o in (orders or self.orders):
+            m = (self.slice_map == o) & np.isfinite(self.alpha)
+            y = np.full(nspec, np.nan)
+            for c in np.where(m.sum(0) >= 3)[0]:
+                r = np.where(m[:, c])[0]
+                a = self.alpha[r, c]
+                k = np.argsort(a)
+                if np.all(np.diff(a[k]) > 0) and a[k][0] <= a0 <= a[k][-1]:
+                    y[c] = np.interp(a0, a[k], r[k].astype(float))
+            out[o] = y
+        return out
+
+    def _ifu_background_region(self):
+        """Channel pixels farther than ``inner`` PSF FWHM (on the sky) from the star."""
+        pb = self.p('background')
+        dist = np.hypot(self.alpha - self.star[0], self.beta - self.star[1])
+        lam = self._wavelength(self.orders[0])
+        fwhm = ifu_fwhm(lam)
+        with np.errstate(invalid='ignore'):
+            mask = (dist >= pb['inner'] * fwhm)
+            if pb['outer'] is not None:
+                mask &= dist <= pb['outer'] * fwhm
+        mask &= self.src.badpix & (self.slice_map > 0) & np.isfinite(dist)
+        if pb.get('star_frac') is not None:
+            star = [s for s, f in self.slice_flux.items() if f > pb['star_frac']]
+            mask &= ~np.isin(self.slice_map, star)
+        return mask, mask.sum(axis=0) >= pb['min_pixels']
 
     # ------------------------------------------------------------------
     # Parameters
@@ -205,6 +308,8 @@ class SpectralExtractor:
 
     def _reference_traces(self):
         """Reference trace positions ``{order: y(x)}`` from the Stage 2 wavelength file."""
+        if self.mode == 'MIRI/MRS':
+            return self._alpha_traces()
         if self.wavelength_file is None:
             raise FileNotFoundError('No Stage 2 wavelength file with reference traces found; '
                                     'set trace reference=None.')
@@ -245,8 +350,11 @@ class SpectralExtractor:
                 cols = (idx.min(), idx.max() + 1)
             if pt.get('reference'):
                 refs = self._reference_traces()
+                # IFU slices never share pixels: no other order to stay clear of
+                others = ([] if self.mode in INDEPENDENT_ORDERS
+                          else [v for k, v in refs.items() if k != o])
                 tr = trace_from_reference(
-                    src.median, good, refs[o], others=[v for k, v in refs.items() if k != o],
+                    src.median, good, refs[o], others=others,
                     halfwidth=hw, std=std, wavelength=wl, columns=cols, snr_min=pc['snr_min'],
                     min_good_frac=pc['min_good_frac'], ref_order=pt['ref_order'], clip=pt['clip'],
                     order=o, gap=pc['gap'])
@@ -278,7 +386,9 @@ class SpectralExtractor:
             self.find_trace()
         pb = self.p('background')
         avoid = list(self.traces.values()) + self._field_trace_objs()
-        if any(self.p('trace', o).get('reference') for o in self.orders):
+        if self.mode == 'MIRI/MRS':
+            self.bkg_mask, self.bkg_ok = self._ifu_background_region()
+        elif any(self.p('trace', o).get('reference') for o in self.orders):
             nspat, nspec = self.src.shape
             for k, y in self._reference_traces().items():
                 if k in self.traces:
@@ -287,9 +397,10 @@ class SpectralExtractor:
                 if ok.sum() > 1:
                     cols = np.where(ok)[0]
                     avoid.append(Trace(order=k, cols=cols, y0=y[cols]))
-        self.bkg_mask, self.bkg_ok = background_region(
-            self.src.shape, avoid, pb['inner'], pb['outer'],
-            good=self.src.badpix, min_pixels=pb['min_pixels'])
+        if self.mode != 'MIRI/MRS':
+            self.bkg_mask, self.bkg_ok = background_region(
+                self.src.shape, avoid, pb['inner'], pb['outer'],
+                good=self.src.badpix, min_pixels=pb['min_pixels'])
         # reference quantities from the background-subtracted median frame
         med = self.src.median
         if self.contam_mask is not None and self.contam_mask.any():
@@ -530,7 +641,7 @@ class SpectralExtractor:
             self._check_joint(members)
         src = self.src
         nspat, nspec = src.shape
-        multi = len(self.orders) > 1
+        multi = self.joint_orders
         pp = {o: self.p('psf', o) for o in self.orders}
         p0 = pp[self.orders[0]]
         pixcorr = p0['pixel_correction']
@@ -892,7 +1003,7 @@ class SpectralExtractor:
 
     def _chunk(self):
         nspat, nspec = self.src.shape
-        per = nspat * nspec * 4 * (10 + (4 * len(self.orders) if len(self.orders) > 1 else 0))
+        per = nspat * nspec * 4 * (10 + (4 * len(self.orders) if self.joint_orders else 0))
         for o, tr in self.traces.items():
             h = self.p('psf', o)['halfwidth']
             per += (2 * int(np.ceil(h)) + 3) * tr.ncol * 8 * 24
@@ -1160,7 +1271,7 @@ class SpectralExtractor:
         prep = {o: dict(dy=np.zeros(1), var_bkg=np.zeros((1, self.traces[o].ncol)))
                 for o in self.orders}
         data = np.nan_to_num(img)[None].astype(np.float32)
-        _, _, total = self._joint(data, err, good, prep, niter=2 if len(self.orders) > 1 else 1,
+        _, _, total = self._joint(data, err, good, prep, niter=2 if self.joint_orders else 1,
                                   refine=0, method='optimal')
         return total[0].astype(float)
 
@@ -1420,7 +1531,7 @@ class SpectralExtractor:
         prep = self._prepare(data, err, good)
         method = method or self.p('extract', self.orders[0])['method']
         out = {}
-        if len(self.orders) > 1 and method == 'joint':
+        if self.joint_orders and method == 'joint':
             niter = self.p('extract', self.orders[0]).get('joint_iters', 3)
             res, models, total = self._joint(data, err, good, prep, niter=niter,
                                              aperture=aperture)
@@ -1580,7 +1691,7 @@ class SpectralExtractor:
     def _psf_settings(self):
         """Everything the PSF of this exposure depends on, except the data."""
         steps = ['trace', 'background', 'psf']
-        if len(self.orders) > 1 or self.field_traces:      # the orders are extracted in the fit
+        if self.joint_orders or self.field_traces:      # the orders are extracted in the fit
             steps.append('extract')
         return plain(dict(
             mode=self.mode, orders=self.orders, params=self._steps(*steps), maps=self._maps_id(),
@@ -2421,7 +2532,9 @@ class Spectra:
             self.orders = [int(x) for x in hdr['ORDERS'].split(',')]
             t = h['TIMES'].data
             self.gidx = np.asarray(t['gidx'])
-            self.times = np.asarray(t['int_mid_BJD_TDB']) if 'int_mid_BJD_TDB' in t.names else None
+            # native float64: FITS columns are big-endian, which C extensions (batman) misread
+            self.times = (np.asarray(t['int_mid_BJD_TDB'], np.float64) if 'int_mid_BJD_TDB' in t.names
+                          else None)
             self.flux, self.err, self.box, self.box_err = {}, {}, {}, {}
             self.maskfrac, self.wavelength, self.cols, self.regressors = {}, {}, {}, {}
             self.contam, self.extra, self.field = {}, {}, {}
@@ -2458,11 +2571,69 @@ class Spectra:
     def bjd(self):
         return None if self.times is None else self.times + 2400000.5
 
+    def _order_list(self, order):
+        """Orders to sum: ``'all'`` / a list, or one order (default: the first, or all
+        of them for modes whose orders are pieces of one spectrum, i.e. MIRI/MRS slices)."""
+        if order is None:
+            return list(self.orders) if self.mode in INDEPENDENT_ORDERS else [self.orders[0]]
+        if isinstance(order, str) and order == 'all':
+            return list(self.orders)
+        return [int(x) for x in np.atleast_1d(order)]
+
+    def _fe(self, o, method):
+        return (self.flux[o], self.err[o]) if method == 'optimal' else (self.box[o], self.box_err[o])
+
+    def combine_orders(self, order='all', method='optimal'):
+        """Sum several orders (MIRI/MRS slices) column by column on a common wavelength grid.
+
+        The grid is the columns of the first order (the brightest slice);
+        every column of the others is added, without interpolation, to the
+        grid column whose wavelength interval (midpoints between grid
+        wavelengths) contains its wavelength. Grid columns that are NaN in
+        any of the summed columns are NaN.
+
+        Returns
+        -------
+        wave : ndarray ``(ncol,)``
+        flux, err : ndarray ``(nint, ncol)``
+        """
+        orders = self._order_list(order)
+        g = orders[0]
+        wave = np.asarray(self.wavelength[g], float)
+        ok = np.isfinite(wave)
+        srt = np.argsort(wave[ok])
+        wg = wave[ok][srt]
+        mid = 0.5 * (wg[1:] + wg[:-1])
+        edges = np.concatenate([[wg[0] - (mid[0] - wg[0])], mid, [wg[-1] + (wg[-1] - mid[-1])]])
+        idx_grid = np.where(ok)[0][srt]                       # grid position -> column of g
+        nint = len(self.flux[g])
+        flux = np.zeros((nint, len(wave)))
+        var = np.zeros((nint, len(wave)))
+        hit = np.zeros(len(wave), bool)
+        for o in orders:
+            f, e = self._fe(o, method)
+            lam = np.asarray(self.wavelength[o], float)
+            k = np.digitize(lam, edges) - 1
+            use = np.isfinite(lam) & (k >= 0) & (k < len(wg))
+            cols = idx_grid[k[use]]
+            np.add.at(flux, (slice(None), cols), f[:, use])
+            np.add.at(var, (slice(None), cols), e[:, use] ** 2)
+            hit[cols] = True
+        flux[:, ~hit] = np.nan
+        return wave, flux, np.sqrt(var)
+
     def white_light(self, order=None, method='optimal', normalise=True):
-        """White-light curve and its error (columns with any NaN are left out)."""
-        o = order or self.orders[0]
-        f, e = (self.flux[o], self.err[o]) if method == 'optimal' else (self.box[o], self.box_err[o])
-        wl, we = white_light(f, e ** 2)
+        """White-light curve and its error (columns with any NaN are left out).
+
+        ``order``: one order, a list or ``'all'`` (summed); default the first
+        order, or all of them for MIRI/MRS (the slices holding the star).
+        """
+        wl = we2 = 0.
+        for o in self._order_list(order):
+            f, e = self._fe(o, method)
+            w, v = white_light(f, e ** 2)
+            wl, we2 = wl + w, we2 + v ** 2
+        we = np.sqrt(we2)
         if normalise:
             m = np.nanmedian(wl)
             wl, we = wl / m, we / m
@@ -2473,6 +2644,11 @@ class Spectra:
 
         Parameters
         ----------
+        order : int, list, 'all' or None
+            As for :meth:`white_light`. With several orders the bins are
+            in wavelength (``edges``, or ``nbins`` equal-width bins over the
+            range common to all of them), and each bin sums every order's
+            columns in it.
         nbins : int or None
             Number of equal-width bins in column (pixel) space.
         edges : sequence or None
@@ -2484,22 +2660,37 @@ class Spectra:
             Mean wavelength of each bin.
         lc, lc_err : ndarray ``(nint, nb)``
         """
-        o = order or self.orders[0]
-        f, e = (self.flux[o], self.err[o]) if method == 'optimal' else (self.box[o], self.box_err[o])
-        lam = self.wavelength[o]
-        if edges is not None:
-            idx = np.digitize(lam, edges) - 1
-            nb = len(edges) - 1
-        else:
-            nb = nbins or 20
-            idx = (np.arange(len(lam)) * nb) // len(lam)
-        good = np.all(np.isfinite(f) & np.isfinite(e), axis=0)
-        wave, lc, le = np.zeros(nb), np.zeros((len(f), nb)), np.zeros((len(f), nb))
-        for b in range(nb):
-            sel = (idx == b) & good
-            wave[b] = np.nanmean(lam[sel]) if sel.any() else np.nan
-            lc[:, b] = np.sum(f[:, sel], 1)
-            le[:, b] = np.sqrt(np.sum(e[:, sel] ** 2, 1))
+        orders = self._order_list(order)
+        if len(orders) > 1 and edges is None:
+            # several orders (slices): equal-width wavelength bins over their common range
+            lo = max(np.nanmin(self.wavelength[o]) for o in orders)
+            hi = min(np.nanmax(self.wavelength[o]) for o in orders)
+            edges = np.linspace(lo, hi, (nbins or 20) + 1)
+        nb = len(edges) - 1 if edges is not None else (nbins or 20)
+        nint = len(self.flux[orders[0]])
+        wsum, wcnt = np.zeros(nb), np.zeros(nb)
+        lc, le2 = np.zeros((nint, nb)), np.zeros((nint, nb))
+        for o in orders:
+            f, e = self._fe(o, method)
+            lam = self.wavelength[o]
+            if edges is not None:
+                idx = np.digitize(lam, edges) - 1
+            else:
+                idx = (np.arange(len(lam)) * nb) // len(lam)
+            good = np.all(np.isfinite(f) & np.isfinite(e), axis=0) & np.isfinite(lam)
+            for b in range(nb):
+                sel = (idx == b) & good
+                if not sel.any():
+                    continue
+                wsum[b] += np.sum(lam[sel])          # mean wavelength of the columns
+                wcnt[b] += sel.sum()
+                lc[:, b] += np.sum(f[:, sel], 1)
+                le2[:, b] += np.sum(e[:, sel] ** 2, 1)
+        with np.errstate(invalid='ignore', divide='ignore'):
+            wave = np.where(wcnt > 0, wsum / wcnt, np.nan)
+        le = np.sqrt(le2)
+        lc[:, wcnt == 0] = np.nan
+        le[:, wcnt == 0] = np.nan
         if normalise:
             m = np.nanmedian(lc, axis=0)
             lc, le = lc / m, le / m

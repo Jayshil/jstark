@@ -174,15 +174,23 @@ class LightCurves:
     # ------------------------------------------------------------------
     @classmethod
     def from_spectra(cls, fname, order=None, method='optimal', name=None):
-        """Read a jstark ``<exposure>_spectra.fits`` file (one order).
+        """Read a jstark ``<exposure>_spectra.fits`` file (one order, or the sum of all).
+
+        ``order='all'`` (the default for MIRI/MRS, whose orders are the IFU
+        slices holding the star) sums the orders on the wavelength grid of
+        the first one (:meth:`~jstark.extraction.Spectra.combine_orders`)
+        and adds their log white-light ratios as regressors ``ratio_<o>``.
 
         ``method='optimal'`` uses the main extraction (``FLUX_O<n>``),
         ``'box'`` the box extraction. All per-integration regressors of the
         extraction (``dy``, ``ds``, ``dx``, ``chi2``, ...) are kept. For
         NIRCam the readout amplifier of each column becomes :attr:`groups`.
         """
+        from ..extraction.config import INDEPENDENT_ORDERS
         from ..extraction.extractor import Spectra
         s = Spectra(fname)
+        if order == 'all' or (order is None and s.mode in INDEPENDENT_ORDERS and len(s.orders) > 1):
+            return cls._from_spectra_sum(s, fname, method, name)
         o = order or s.orders[0]
         if o not in s.orders:
             raise ValueError(f'Order {o} not in {fname} (orders {s.orders}).')
@@ -201,6 +209,31 @@ class LightCurves:
                     satgrp=s.satgrp.get(o), ngroups=s.ngroups, contam=s.contam.get(o))
         return cls(s.bjd, f, e, wavelength=s.wavelength[o], regressors=regs, index=s.gidx,
                    name=name, meta=meta, groups=s.amp.get(o))
+
+    @classmethod
+    def _from_spectra_sum(cls, s, fname, method, name):
+        """All orders summed on the first order's wavelength grid (MIRI/MRS slices).
+
+        Regressors: those of the first (brightest) order, plus ``ratio_<o>``,
+        the log white-light ratio of every other order to the first (the
+        pointing across the slices).
+        """
+        if method == 'box' and not all(o in s.box for o in s.orders):
+            raise ValueError('No box extraction in this file.')
+        if s.bjd is None:
+            raise ValueError(f'{fname} has no integration times.')
+        wave, f, e = s.combine_orders('all', method=method)
+        o0 = s.orders[0]
+        regs = {k: np.asarray(v, float) for k, v in s.regressors[o0].items()}
+        w0, _ = s.white_light(order=o0, method=method)
+        for o in s.orders[1:]:
+            wo, _ = s.white_light(order=o, method=method)
+            r = np.log(wo / w0)
+            regs[f'ratio_{o}'] = r - np.nanmedian(r)
+        meta = dict(mode=s.mode, order=list(s.orders), method=method, file=fname, cols=s.cols[o0],
+                    satgrp=None, ngroups=s.ngroups, contam=None)
+        return cls(s.bjd, f, e, wavelength=wave, regressors=regs, index=s.gidx, name=name,
+                   meta=meta)
 
     @classmethod
     def from_photometry(cls, fname, method='psf', pld=None, wavelength=None, name=None):
@@ -663,6 +696,80 @@ class LightCurves:
         lc.meta['common_mode'] = dict(mode=mode,
                                       n_missing=int(np.sum(~np.all(np.isfinite(cm2), axis=1))))
         return lc
+
+    def transit_free_regressor(self, name, planet, times=None, new=None, poly=2, ramp_tau=0.01):
+        """Add a copy of regressor ``name`` without its smooth trend and its transit-shaped part.
+
+        Some regressors respond to the star's brightness, so they follow the
+        transit itself: e.g. the PSF width ``ds`` of MIRI MRS (and other bright
+        MIRI sources) narrows when the star is fainter (the brighter-fatter
+        effect). Used as they are, they absorb part of the transit depth.
+        This fits the regressor, by linear least squares, with a polynomial in
+        time (``poly``), an exponential ramp (``exp(-t / ramp_tau)``, days;
+        None for none) and the transit flux drop ``1 - planet``, and stores
+        the residual (the fast part, which follows pointing and focus) as
+        regressor ``new`` (default ``name + 'fast'``).
+
+        Parameters
+        ----------
+        name : str
+            A stored regressor (1D, 2D or per channel; each column on its own).
+        planet : array
+            The planet model normalised out of transit (1 out of transit), e.g.
+            ``BroadbandFit.residuals(dataset, components=True)['planet']`` of a
+            white-light fit without the new regressor. Either ``(nint,)`` in
+            this object's order, or with ``times``.
+        times : array or None
+            Times of ``planet``; it is interpolated linearly to every
+            integration (so integrations a fit clipped are kept), NaN outside
+            their range.
+
+        Returns
+        -------
+        dict
+            ``coef`` and ``err`` of the transit term per column (the change of
+            the regressor per unit relative flux drop), and the new name.
+        """
+        new = new or f'{name}fast'
+        if name in self.channel_regressors:
+            v, per_channel = self.channel_regressors[name], True
+        elif name in self.regressors:
+            v, per_channel = self.regressors[name], False
+        else:
+            raise KeyError(f'Unknown regressor {name!r}; available: {self.regressor_names()}')
+        if times is None:
+            p = np.asarray(planet, float)
+        else:                                  # the planet model is smooth: interpolate in time
+            ts, pv = np.asarray(times, float), np.asarray(planet, float)
+            if ts.shape != pv.shape:
+                raise ValueError('times and planet do not match.')
+            o = np.argsort(ts)
+            p = np.interp(self.times, ts[o], pv[o], left=np.nan, right=np.nan)
+        if p.shape != (self.nint,):
+            raise ValueError(f'planet has shape {p.shape}; give {self.nint} values or their times.')
+        v2 = np.asarray(v, float).reshape(self.nint, -1)
+        tt = (self.times - self.times.min()) / max(np.ptp(self.times), 1e-12)
+        cols = [tt ** k for k in range(poly + 1)]
+        if ramp_tau is not None:
+            cols.append(np.exp(-(self.times - self.times.min()) / ramp_tau))
+        A = np.column_stack(cols + [1. - p])
+        out = np.full_like(v2, np.nan)
+        coef, err = [], []
+        for j in range(v2.shape[1]):
+            ok = np.isfinite(v2[:, j]) & np.all(np.isfinite(A), axis=1)
+            if ok.sum() <= A.shape[1]:
+                raise ValueError(f'Too few valid integrations for regressor {name!r}.')
+            c, *_ = np.linalg.lstsq(A[ok], v2[ok, j], rcond=None)
+            r = v2[ok, j] - A[ok] @ c
+            cov = np.linalg.pinv(A[ok].T @ A[ok]) * np.sum(r ** 2) / (ok.sum() - A.shape[1])
+            out[ok, j] = r
+            coef.append(c[-1])
+            err.append(np.sqrt(cov[-1, -1]))
+        self.add_regressor(new, out.reshape(np.shape(v)), per_channel=per_channel)
+        info = dict(name=new, coef=np.array(coef), err=np.array(err))
+        self.meta.setdefault('transit_free_regressors', {})[new] = dict(
+            source=name, coef=info['coef'].tolist(), err=info['err'].tolist())
+        return info
 
     def split(self, groups=None, prefix='A'):
         """One dataset per channel group (e.g. per readout amplifier).

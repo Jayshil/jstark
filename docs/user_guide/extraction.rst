@@ -282,6 +282,45 @@ aperture (subtracted) for dilution checks.
 
 ``diagnostics.plot_contaminants(ex, image)`` shows the mask and the traces.
 
+MIRI MRS (integral field)
+-------------------------
+
+*In development.* The MRS image slicer cuts the field into slices; each is
+dispersed onto its own strip of the detector, interleaved with the other
+slices, and the star spreads over several of them. jstark extracts the
+detector slices directly (no cube): one extractor per IFU channel, each
+slice holding the star treated as an independent order::
+
+    ex = SpectralExtractor('<exposure>_cleaninfo.fits', channel=1)   # products in .../ch1/
+    ex.find_trace()
+    ex.fit_psf()
+    ex.run()
+    spec = Spectra(ex.spectra_file())
+    wl, wl_err = spec.white_light()          # sum of the slices
+    wave, lc, lc_err = spec.bin(nbins=20)    # wavelength bins, summed over the slices
+
+* The star's position (``ex.star``, arcsec) and the fraction of its light
+  in every slice (``ex.slice_flux``) are measured on the median frame; the
+  slices with at least ``slice_frac`` (default 3%) of the light are
+  extracted (``orders=[...]`` to choose them). Only slices within 1.5 PSF
+  FWHM of the star across the slices can hold light, so that background
+  noise in distant slices (channel 4, faint star on a bright thermal
+  background) does not select them.
+* The trace in each slice is where the Stage 2 along-slice coordinate equals
+  the star's (``trace reference='alpha'``), with a fitted quadratic
+  correction.
+* The background is the median, per detector row, of every pixel of the
+  channel farther than ``background inner`` PSF FWHM (on the sky) from the
+  star.
+* The default extraction half-width is 2 pixels, about 1-1.5 PSF FWHM.
+  The PSF wings carry light that pointing jitter moves in and out of the
+  window, so a narrow window is quieter. In HD 189733 b data it was 11-20%
+  quieter in the white light than a half-width of 4 in channels 1-3.
+* Pointing jitter across the slices moves light between neighbouring
+  slices: single slices vary by up to 1%, their sum by far less. Use the sum
+  (the default of :meth:`~jstark.extraction.Spectra.white_light` and
+  :meth:`~jstark.extraction.Spectra.bin` for MRS; ``order=...`` for one slice).
+
 Choosing the aperture and background region
 -------------------------------------------
 
