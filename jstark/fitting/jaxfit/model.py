@@ -471,6 +471,17 @@ class JaxModel:
         replacing the model's fixed values)."""
         return self.prior_set.as_dict(x, fixed)
 
+    def relabel(self, x, fixed=None):
+        """Draws ``x`` (``(..., ndim)`` parameter values) with interchangeable GP terms put
+        in a fixed order (:func:`.gp.relabel`: two SHOs with ``rho1 < rho2``); the model and
+        likelihood of every draw are unchanged. ``fixed``: fixed values (batched fits)."""
+        fx = dict(self.prior_set.fixed, **(fixed or {}))
+        for n in self.names:
+            cfg = self.config[n]
+            if cfg['gp'] is not None:
+                x = _gp.relabel(cfg['gp'], cfg['gp_params'], self.prior_set.free, fx, x)
+        return x
+
     def _gp(self, pv, inst, d, variance):
         """tinygp GaussianProcess of a dataset (None without a GP)."""
         cfg = self.config[inst]

@@ -22,7 +22,8 @@ import numpy as np
 
 from .lightcurve import as_lightcurves, check_bjd, check_name
 from .priors import (build_priors, check_groups, expand_group_options, expand_group_priors,
-                     model_report, normalise_priors, priors_to_text, stray_priors)
+                     gp_variables, model_report, normalise_priors, priors_to_text, stray_priors,
+                     JAX_ONLY_GP)
 from .utils import b_to_inc, rho_to_ar, phase_curve_quantities
 from ..extraction.metrics import p2p_sigma
 
@@ -322,9 +323,16 @@ class BroadbandFit:
         (``nuisance`` included) the setting goes to each of its datasets.
         Full juliet names always work too.
     gp_kernel : str or dict
-        Kernel used to add default GP priors when you give none
-        (``'matern'``, ``'exp'``, ``'matern-exp'``, ``'sho'``). The kernel
-        juliet uses is set by the names of the GP priors.
+        Kernel used to add default GP priors for the variables you give no
+        prior for (``'matern'``, ``'exp'``, ``'matern-exp'``, ``'sho'``,
+        ``'sho-rho'``; ``'qp'`` and ``'two-sho'`` have no defaults). Nothing
+        is added once you give a GP prior of a variable outside that kernel
+        (you chose another kernel). The kernel is set by the names of the GP
+        priors, as in juliet. JAX samplers only: ``GP_S0``, ``GP_Q``,
+        ``GP_rho`` (SHO with ``rho = 2 pi / omega0``, the undamped period),
+        and ``GP_S01``, ``GP_Q1``, ``GP_rho1``, ``GP_S02``, ``GP_Q2``,
+        ``GP_rho2`` (two independent SHOs; ``rho1 < rho2`` is enforced, so
+        term 1 is the shorter period).
     ld_laws : str or dict
         Limb-darkening law for all datasets, or ``{name: law}``.
     nuisance : dict or None
@@ -804,6 +812,7 @@ class BroadbandFit:
         name = jax_sampler_name(sampler)
         if name is not None:
             return self._fit_jax(name, overwrite, fit_kwargs)
+        self._check_juliet_kernels(sampler)
         if (fit_kwargs.get('nthreads') or 1) > 1:
             for n, nl in self.non_linear.items():
                 try:
@@ -820,6 +829,17 @@ class BroadbandFit:
         self.results = self.dataset.fit(sampler=sampler, **fit_kwargs)
         self._write_summary()
         return self.results
+
+    def _check_juliet_kernels(self, sampler):
+        """GP kernels of the JAX models only (SHO with rho, two independent SHOs) cannot be
+        fitted with juliet: error before juliet starts."""
+        for n in self.names:
+            have = gp_variables(self.priors, n)
+            for kern, var in JAX_ONLY_GP.items():
+                if have == set(var):
+                    raise ValueError(f'Dataset {n}: the GP kernel {kern} (priors GP_'
+                                     f'{", GP_".join(var)}) is only available with the JAX samplers '
+                                     f"({', '.join(JAX_SAMPLERS)}), not with juliet's {sampler}.")
 
     def _write_summary(self):
         try:

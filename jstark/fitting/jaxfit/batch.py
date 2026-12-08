@@ -325,6 +325,7 @@ def _run_group(models, name, opts, batch=None, seeds=None, done=None):
         for k, b in enumerate(ok):
             z = cs[k] + u[k] @ Ls[k].T                  # (nchains, ndraws, ndim)
             x, ll = valj(jnp.asarray(z.reshape(-1, z.shape[-1])), _take(args, k))
+            x = models[b].relabel(np.asarray(x))           # interchangeable GP terms in order
             st = dict(starts[k])
             if 'map' in st:
                 st['map'] = dict(zip(ps0.free, np.asarray(st['map'], float).tolist()))

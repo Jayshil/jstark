@@ -1720,6 +1720,8 @@ juliet to < 1e-8 m/s and < 1e-7 relative flux.
   given, so george kernels and DoubleSHO always get an extra prior and
   juliet then finds no kernel. The JAX models support them (tested by
   removing the extra prior).
+  *Fixed 2026-12-08 (§5.20):* defaults are added only when every GP prior
+  given is a variable of `gp_kernel`.
 - `_check_eclipse_timing` still refuses a fixed `t_secondary` with a varying
   orbit (a juliet + batman bug, 5.3); the JAX models would place it
   correctly, but the check stays so both backends accept the same fits.
@@ -2447,6 +2449,41 @@ batched spectroscopic fits resume per bin.
   `run_batch` without `seeds` keeps the old key scheme but its per-call
   compilation also changes the rounding (the old `lax.map` over the whole
   group compiled differently).
+
+### 5.20 JAX GP kernels: SHO with rho, two independent SHOs (2026-12-08)
+
+User request: the SHO by its undamped period `rho = 2 pi / omega0`, and a
+double SHO with unrelated terms (two timescales). User decisions: amplitude
+`S0` only (no sigma variants), JAX samplers only, default-prior fix.
+
+- `CeleriteSHORhoKernel` (`GP_S0`, `GP_Q`, `GP_rho`) and
+  `CeleriteTwoSHOKernel` (`GP_S01`, `GP_Q1`, `GP_rho1`, `GP_S02`, `GP_Q2`,
+  `GP_rho2`) in `jaxfit/gp.py` (variables in `priors.JAX_ONLY_GP`, which has
+  no jax import, so `BroadbandFit` can refuse them with a juliet sampler
+  before juliet starts). Log-likelihoods equal celerite's `SHOTerm` (sum)
+  to 1e-9 relative; SHO with rho is bit-identical to SHO with omega0.
+- `gp_kernel='sho-rho'` defaults: S0 LU(1e-16, 1e-4), Q fixed 1/sqrt 2, rho
+  LU(cadence, 10 x span); `'two-sho'` has no defaults (as `'qp'`).
+- **Default-prior fix:** `build_priors` adds `gp_kernel` defaults only when
+  every given GP variable of the dataset belongs to that kernel. Before, a
+  `GP_rho` (matern default) was added to e.g. DoubleSHO or SE priors and no
+  kernel matched; they needed `gp_kernel=None`. Only setups that failed
+  before change.
+- **Ordering of the two terms (changed from the agreed plan):** the plan
+  was a hard `rho1 < rho2` (log-likelihood -inf otherwise). On a test with
+  periods 0.012 and 0.08 d (500-600 pts over 0.24 d, identical LU priors),
+  NUTS gave 1710 divergences in 4000 draws, R-hat 1.12 and ESS 25-100 for
+  the GP parameters: the broad `rho2` posterior (0.013-0.44 d) runs into the
+  wall at `rho1`. The kernel is symmetric under swapping the terms, so the
+  sampler now explores the unordered parameters and every draw is relabelled
+  (`gp.relabel`, `JaxModel.relabel`, applied in `JaxResults.from_chains`
+  and `batch`): where `rho1 > rho2` the terms swap. Same run: 8
+  divergences, R-hat 1.006, ESS > 1300 for the GP parameters; rho1 0.0128
+  (0.0034-0.0161, truth 0.012), rho2 0.041 (0.013-0.44, truth 0.08). The
+  model and log-likelihood of every draw are unchanged, and lnZ needs no
+  ln 2 correction. Swaps only when the terms are interchangeable (each pair
+  both free, or fixed to the same value); with different priors per term,
+  relabelled draws mix them, so keep such priors apart.
 
 ## 6. Open issues and next steps
 

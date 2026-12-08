@@ -112,7 +112,9 @@ be in both (e.g. a linear slope in time plus a GP in time).
 * **GP**: one name gives a 1D input (celerite kernels), a list a
   multi-dimensional one (george). juliet picks the kernel from the names of
   the GP priors; ``gp_kernel`` (``'matern'``, ``'exp'``, ``'matern-exp'``,
-  ``'sho'``) only sets the default priors added when you give none. A 1D
+  ``'sho'``, ``'sho-rho'``) only sets the default priors added for the
+  variables of that kernel you give no prior for (none once you give a
+  prior of another kernel's variable, e.g. ``GP_Q0`` of the double SHO). A 1D
   input that is not sorted (e.g. a centroid) is handled by ordering the
   dataset by it, as celerite requires.
 * **Non-linear**: your own function of regressors and parameters, per
@@ -631,7 +633,14 @@ limb-darkening law and parametrisation), eclipses, the Cowan & Agol and
 sinusoidal phase curves, several planets, dilution, the flux offset, linear
 regressors, ramps, supersampling, the jitter, juliet's GP kernels (in
 `tinygp <https://tinygp.readthedocs.io>`_), radial velocities and the
-light-travel delay. On random parameter draws, transits with the quadratic
+light-travel delay. Two GP kernels exist only for the JAX samplers: an SHO
+with its undamped period ``rho = 2 pi / omega0`` (priors ``GP_S0``,
+``GP_Q``, ``GP_rho``; ``gp_kernel='sho-rho'`` for default priors), and two
+independent SHOs for two timescales (``GP_S01``, ``GP_Q1``, ``GP_rho1``,
+``GP_S02``, ``GP_Q2``, ``GP_rho2``; no default priors). The two terms are
+interchangeable, so every draw is relabelled to have ``rho1 < rho2`` (term
+1 is the shorter period); give both terms the same priors, or priors that
+do not overlap. On random parameter draws, transits with the quadratic
 and linear laws, eclipses and phase curves agree with juliet to better than
 0.1 ppm. The other laws differ from juliet's batman by 3-8 ppm, because
 batman integrates them less accurately (with a tighter batman tolerance

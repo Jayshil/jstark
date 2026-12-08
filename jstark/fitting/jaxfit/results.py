@@ -61,6 +61,7 @@ class JaxResults:
         nch, ndraw, ndim = z.shape
         flat = z.reshape(nch * ndraw, ndim)
         x = jax.jit(jax.vmap(lambda q: model.prior_set.constrain(q)[0]))(flat)
+        x = jnp.asarray(model.relabel(np.asarray(x)))     # interchangeable GP terms in order
         npts = sum(int(d['t'].size) for d in model.data.values())
         ll = jax.jit(lambda xs: _batched(lambda q: model._log_likelihood(q, model.data), xs,
                                          2e6 // max(npts, 1)))(x)

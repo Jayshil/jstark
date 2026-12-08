@@ -41,7 +41,7 @@ import warnings
 import numpy as np
 
 __all__ = ['normalise_priors', 'build_priors', 'model_report', 'GP_KERNELS', 'covers',
-           'priors_to_text', 'check_phase_curves', 'check_groups', 'expand_group_priors',
+           'priors_to_text', 'JAX_ONLY_GP', 'gp_variables', 'check_phase_curves', 'check_groups', 'expand_group_priors',
            'expand_group_options', 'stray_priors']
 
 # juliet kernel variables (celerite kernels take a 1D regressor)
@@ -50,8 +50,27 @@ GP_KERNELS = {
     'exp': ('sigma', 'timescale'),            # CeleriteExpKernel
     'matern-exp': ('sigma', 'timescale', 'rho'),
     'sho': ('S0', 'Q', 'omega0'),             # CeleriteSHOKernel
+    'sho-rho': ('S0', 'Q', 'rho'),            # SHO with rho = 2 pi / omega0 (JAX samplers only)
     'qp': ('B', 'C', 'L', 'Prot'),            # CeleriteQPKernel (no default priors)
+    'two-sho': ('S01', 'Q1', 'rho1', 'S02', 'Q2', 'rho2'),   # two independent SHOs (JAX only;
+}                                                           # no default priors)
+
+# GP kernels of the JAX models that juliet does not have: {kernel: variables}
+JAX_ONLY_GP = {
+    'CeleriteSHORhoKernel': ('S0', 'Q', 'rho'),
+    'CeleriteTwoSHOKernel': ('S01', 'Q1', 'rho1', 'S02', 'Q2', 'rho2'),
 }
+
+
+def gp_variables(priors, ds):
+    """Variables of the ``GP_<variable>_..._<ds>`` priors of dataset ``ds`` (global
+    ``GP_..._lc`` / ``_rv`` priors left out)."""
+    out = set()
+    for k in priors:
+        parts = k.split('_')
+        if parts[0] == 'GP' and len(parts) > 2 and ds in parts[2:]:
+            out.add(parts[1])
+    return out
 
 DEFAULT_NUISANCE = {
     'mdilution': ('fixed', 1.0),
@@ -243,6 +262,9 @@ def _gp_defaults(kernel, x):
     if kernel == 'sho':
         return {'S0': ('loguniform', [1e-16, 1e-4]), 'Q': ('fixed', 1. / np.sqrt(2.)),
                 'omega0': ('loguniform', [2. * np.pi / (10. * span), 2. * np.pi / dx])}
+    if kernel == 'sho-rho':
+        return {'S0': ('loguniform', [1e-16, 1e-4]), 'Q': ('fixed', 1. / np.sqrt(2.)),
+                'rho': ('loguniform', [dx, 10. * span])}
     raise ValueError(f'No default priors for GP kernel {kernel!r}; give the GP_ priors yourself.')
 
 
@@ -315,7 +337,9 @@ def build_priors(priors, datasets, nuisance=None, verbose=True, rvs=None):
             if kern not in GP_KERNELS:
                 raise ValueError(f'GP kernel {kern!r} not known; use one of {list(GP_KERNELS)}.')
             have = [v for v in GP_KERNELS[kern] if covers(out, f'GP_{v}', ds)]
-            if len(have) < len(GP_KERNELS[kern]):
+            # priors of a variable outside gp_kernel: you chose another kernel, add nothing
+            other = gp_variables(out, ds) - set(GP_KERNELS[kern])
+            if len(have) < len(GP_KERNELS[kern]) and not other:
                 x = info.get('gp_x')
                 x = np.asarray(x)[:, 0] if np.ndim(x) == 2 else x
                 d = _gp_defaults(kern, x)

@@ -22,6 +22,11 @@ CeleriteDoubleSHOKernel    sigma, Q0,       two SHOs (juliet's formulas, its
                            period, f, dQ    ``omega2`` included)
 CeleriteMaternSHOKernel    sigma, rho, S0,  Matern + SHO
                            Q, omega0
+CeleriteSHORhoKernel       S0, Q, rho       SHO with ``omega0 = 2 pi / rho`` (rho: the
+                                            undamped period; JAX only)
+CeleriteTwoSHOKernel       S01, Q1, rho1,   two independent SHOs; the draws are
+                           S02, Q2, rho2    relabelled so that ``rho1 < rho2`` (term
+                                            1 is the shorter period; JAX only)
 SEKernel                   sigma, alpha<i>  ``n (1e-6 sigma)^2 exp(-sum alpha_i
                                             dx_i^2 / 2)`` (george, dense; n =
                                             number of regressors: george's
@@ -33,6 +38,20 @@ ExpSineSquaredSEKernel     sigma, alpha,    ``(1e-6 sigma)^2 exp(-alpha dx^2 / 2
                                             george's linear ``gamma``)
 =========================  ===============  ======================================
 
+The two JAX-only kernels are not juliet's: fits with them need a JAX
+sampler. Two SHO terms are interchangeable (the kernel is the same with
+the terms swapped), so the posterior has two mirrored modes. The sampler
+explores the unordered parameters, and every draw is then relabelled
+(:func:`relabel`): where ``rho1 > rho2`` the two terms swap, so term 1 is
+always the shorter period. Relabelling changes neither the model nor the
+likelihood of a draw, nor lnZ. (A hard ``rho1 < rho2`` boundary in the
+likelihood instead gave ~40% divergent NUTS transitions where the broad
+``rho2`` posterior reached ``rho1``.) A swap needs the two terms to be
+interchangeable: each pair (``S01``/``S02``, ``Q1``/``Q2``,
+``rho1``/``rho2``) both free, or fixed to the same value; otherwise the
+draws are left as sampled. With different priors on the two terms, keep
+them apart (relabelled draws mix them).
+
 The celerite kernels need a sorted 1D regressor (``BroadbandFit`` sorts
 the dataset by it) and cost O(N); the george ones are dense, O(N^3), and
 exact (juliet uses george's approximate HODLR solver by default).
@@ -41,7 +60,10 @@ import numpy as np
 
 import jax.numpy as jnp
 
-__all__ = ['KERNELS', 'QUASISEP', 'find_kernel', 'build_kernel', 'MATERN_EPS']
+from ..priors import JAX_ONLY_GP
+
+__all__ = ['KERNELS', 'QUASISEP', 'JAX_ONLY', 'find_kernel', 'build_kernel', 'relabel',
+           'MATERN_EPS']
 
 MATERN_EPS = 0.01        # juliet's default matern_eps
 
@@ -56,6 +78,8 @@ KERNELS = {
     'CeleriteMaternSHOKernel': ('sigma', 'rho', 'S0', 'Q', 'omega0'),
     'ExpSineSquaredSEKernel': ('sigma', 'alpha', 'Gamma', 'Prot'),
 }
+KERNELS.update(JAX_ONLY_GP)          # kernels juliet does not have
+JAX_ONLY = tuple(JAX_ONLY_GP)
 QUASISEP = tuple(k for k in KERNELS if k.startswith('Celerite'))
 
 
@@ -135,6 +159,11 @@ def build_kernel(name, p):
         return _sho(S1, Q1, w1) + _sho(S2, Q2, w2)
     if name == 'CeleriteMaternSHOKernel':
         return _matern(p['sigma'], p['rho']) + _sho(p['S0'], p['Q'], p['omega0'])
+    if name == 'CeleriteSHORhoKernel':
+        return _sho(p['S0'], p['Q'], 2. * jnp.pi / p['rho'])
+    if name == 'CeleriteTwoSHOKernel':
+        return (_sho(p['S01'], p['Q1'], 2. * jnp.pi / p['rho1'])
+                + _sho(p['S02'], p['Q2'], 2. * jnp.pi / p['rho2']))
     amp = (1e-6 * p['sigma']) ** 2
     if name in ('SEKernel', 'M32Kernel'):
         # george's ConstantKernel in n dimensions is n exp(log_constant): juliet's amplitude is
@@ -146,6 +175,39 @@ def build_kernel(name, p):
         return amp * kernels.ExpSquared(scale=1. / jnp.sqrt(p['alpha'])) * \
             kernels.ExpSineSquared(scale=p['Prot'], gamma=jnp.log(p['Gamma']))
     raise ValueError(f'Unknown GP kernel {name!r}.')
+
+
+_TERMS = (('S01', 'S02'), ('Q1', 'Q2'), ('rho1', 'rho2'))
+
+
+def relabel(name, params, free, fixed, x):
+    """Draws ``x`` (``(..., len(free))``, parameter values) with the two SHO terms of a
+    ``CeleriteTwoSHOKernel`` swapped where ``rho1 > rho2`` (term 1: the shorter period).
+
+    ``params``: ``{variable: prior name}`` of the kernel; ``free``: names of the
+    columns of ``x``; ``fixed``: ``{name: value}``. Unchanged for other kernels, and
+    when the terms are not interchangeable (a pair with one free and one fixed
+    parameter, or fixed to different values).
+    """
+    if name != 'CeleriteTwoSHOKernel':
+        return x
+    x = np.array(x, float, copy=True)
+    pairs = []
+    for a, b in _TERMS:
+        na, nb = params[a], params[b]
+        if na in free and nb in free:
+            pairs.append((free.index(na), free.index(nb)))
+        elif na in free or nb in free or fixed[na] != fixed[nb]:
+            return x                          # terms not interchangeable
+    if not pairs or params['rho1'] not in free:
+        return x                              # nothing free to swap (or both rho fixed)
+    i1, i2 = free.index(params['rho1']), free.index(params['rho2'])
+    swap = x[..., i1] > x[..., i2]
+    for i, j in pairs:
+        xi, xj = x[..., i].copy(), x[..., j].copy()
+        x[..., i] = np.where(swap, xj, xi)
+        x[..., j] = np.where(swap, xi, xj)
+    return x
 
 
 def scale_input(name, p, X):
