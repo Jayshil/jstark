@@ -761,10 +761,12 @@ class SpectroscopicFit:
 
 
 def _run_batched(todo, fit_kwargs, nsamples, batch, verbose, report=None):
-    """blackjax-nuts over the bins ``todo`` (``[(index, BroadbandFit)]``) at once
-    (:func:`jaxfit.batch.run_batch`); every bin is then saved as by
-    :meth:`BroadbandFit.fit`. ``report(k, index, result)`` is called per bin as it finishes;
-    returns ``[(index, result)]``."""
+    """blackjax-nuts over the bins ``todo`` (``[(index, BroadbandFit)]``) together
+    (:func:`jaxfit.batch.run_batch`, ``batch`` bins per compiled call); every bin is saved as
+    by :meth:`BroadbandFit.fit` as soon as its call finishes, so an interrupted run keeps the
+    finished bins. The random keys of a bin come from its index (same draws whichever bins
+    run together). ``report(k, index, result)`` is called per bin as it finishes; returns
+    ``[(index, result)]``."""
     from .jaxfit.batch import run_batch
     name = 'blackjax-nuts'
     out = []
@@ -794,31 +796,35 @@ def _run_batched(todo, fit_kwargs, nsamples, batch, verbose, report=None):
             done(i, dict(ok=False, error=traceback.format_exc(), seconds=np.nan))
     if not prepared:
         return out
-    t0 = time.time()
     opts = dict(opts, progress=verbose and opts.get('progress', True))
-    try:
-        results = run_batch([bb.jax_model for _, bb in prepared], name, batch=batch, **opts)
-    except Exception:
-        err = traceback.format_exc()
-        for i, _ in prepared:
-            done(i, dict(ok=False, error=err, seconds=np.nan))
-        return out
-    shared = (time.time() - t0) / len(prepared)
-    for (i, bb), r in zip(prepared, results):
-        t1 = time.time()
+
+    def finished(k, r):
+        i, bb = prepared[k]
         if isinstance(r, Exception):
             err = ''.join(traceback.format_exception(type(r), r, r.__traceback__))
             done(i, dict(ok=False, error=err, seconds=np.nan))
-            continue
+            return
+        t1 = time.time()
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore')
                 bb._jax_finish(name, r, new=True)
                 bb.diagnostics(save=True)
                 bb.save_residuals(nsamples=nsamples)
-            done(i, dict(ok=True, seconds=shared + time.time() - t1))
+            # its share of the batched run, and its own saving
+            done(i, dict(ok=True, seconds=sum(r.timing.values()) + time.time() - t1))
         except Exception:
             done(i, dict(ok=False, error=traceback.format_exc(), seconds=np.nan))
+
+    try:
+        run_batch([bb.jax_model for _, bb in prepared], name, batch=batch,
+                  seeds=[i for i, _ in prepared], callback=finished, **opts)
+    except Exception:
+        err = traceback.format_exc()
+        reported = {i for i, _ in out}
+        for i, _ in prepared:
+            if i not in reported:
+                done(i, dict(ok=False, error=err, seconds=np.nan))
     return out
 
 

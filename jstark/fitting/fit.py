@@ -35,7 +35,8 @@ JULIET_FILES = ('lc.dat', 'rvs.dat', 'priors.dat', 'LM_lc_regressors.dat', 'GP_l
 JSTARK_FILES = ('jstark_fit.json', 'jstark_summary.ecsv', 'jstark_diagnostics.ecsv',
                 'jstark_residuals.npz', 'jstark_nonlinear.npz', 'jstark_rv_diagnostics.ecsv',
                 'jstark_jax_posteriors.npz', 'jstark_jax_diagnostics.ecsv', 'jstark_jax_inputs.npz',
-                'jstark_jax_priors.json', 'jstark_jax_priors.dat', 'jstark_jax_posteriors.dat')
+                'jstark_jax_priors.json', 'jstark_jax_priors.dat', 'jstark_jax_posteriors.dat',
+                'jstark_jax_checkpoint.pkl', 'jstark_jax_checkpoint.pkl.tmp')
 # Samplers of the JAX models (jstark.fitting.jaxfit); every other sampler name goes to juliet
 JAX_SAMPLERS = ('blackjax-nuts', 'numpyro-nuts', 'blackjax-nss')
 # juliet.fit options that change the JAX model too
@@ -778,6 +779,15 @@ class BroadbandFit:
             ``n_live_points``), ``num_delete`` (nlive / 10), ``num_inner_steps``
             (5 x dimension), ``dlogz`` (0.01), ``max_steps``, ``nsamples``
             (default: the effective sample size), ``seed``, ``progress``.
+            All JAX samplers: ``checkpoint_every`` (600 s; None: off)
+            saves an unfinished run in ``out_folder``
+            (``jstark_jax_checkpoint.pkl``; also on Ctrl-C) and the next
+            ``fit`` of the same fit with the same options continues it,
+            giving the same draws (``progress``, ``checkpoint_every`` and
+            for blackjax-nss ``max_steps`` may change; other changes raise
+            an error, ``overwrite=True`` discards it). NUTS: saved after
+            the warmup and every tenth of the draws (the warmup is not
+            split); blackjax-nss: at any step.
             All JAX samplers take juliet's model options ``pl``, ``pu``,
             ``ecclim``, ``light_travel_delay``, ``stellar_radius``, ``ta``.
             Other juliet options are ignored with a warning.
@@ -823,7 +833,7 @@ class BroadbandFit:
         opts, res = self._jax_prepare(sampler, overwrite, fit_kwargs)
         new = res is None
         if new:
-            res = run_sampler(self.jax_model, sampler, **opts)
+            res = run_sampler(self.jax_model, sampler, checkpoint=self.out_folder, **opts)
         return self._jax_finish(sampler, res, new)
 
     def _jax_prepare(self, sampler, overwrite, fit_kwargs):
@@ -854,12 +864,21 @@ class BroadbandFit:
                 res = None                     # another sampler's run of the same fit: run again
             elif self.verbose:
                 print(f'Loaded the finished {sampler} fit from {self.out_folder}')
+        if res is None:
+            from .jaxfit.checkpoint import Checkpoint
+            ck = Checkpoint(self.out_folder, sampler, check_run(sampler, sampler_opts)[1])
+            if ck.exists():
+                ck.check()                     # unfinished run of other options: error
+                if self.verbose:
+                    print(f'Continuing the unfinished {sampler} run saved in {ck.path}')
         return sampler_opts, res
 
     def _jax_finish(self, sampler, res, new=True):
         """Save (``new``) and report a JAX run, and make it the results of this fit."""
         if new:
+            from .jaxfit.checkpoint import Checkpoint
             tab = res.save(self.out_folder)
+            Checkpoint(self.out_folder, sampler, {}).remove()      # the run is saved
             report = res.report(tab).split('\n')
             if self.verbose:
                 print(report[0])

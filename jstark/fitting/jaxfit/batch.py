@@ -18,6 +18,11 @@ on a GPU, 1 on a CPU). Each fit keeps its own step size and mass matrix.
 * Starting points and the whitening (Laplace covariance at the posterior
   maximum) are found per fit as in :func:`~jstark.fitting.jaxfit.run_sampler`,
   with the shared compiled function.
+* The fits of a group are sampled ``batch`` at a time (one call of the
+  compiled program each; the last call padded to the same size), and every
+  fit is handed to ``callback`` when its call finishes: a
+  :class:`~jstark.fitting.SpectroscopicFit` saves each bin then, so an
+  interrupted run loses at most the bins of the current call.
 """
 import time
 
@@ -121,7 +126,7 @@ def default_batch(nfits):
     return min(nfits, GPU_BATCH) if jax.default_backend() not in ('cpu',) else 1
 
 
-def run_batch(models, sampler='blackjax-nuts', batch=None, **options):
+def run_batch(models, sampler='blackjax-nuts', batch=None, seeds=None, callback=None, **options):
     """Sample the posteriors of several :class:`~jstark.fitting.jaxfit.JaxModel` together.
 
     Parameters
@@ -136,6 +141,15 @@ def run_batch(models, sampler='blackjax-nuts', batch=None, **options):
         Fits vmapped at once within a structure (``jax.lax.map`` batch
         size); default :func:`default_batch` (up to 32 on a GPU, 1 on a
         CPU).
+    seeds : list of int or None
+        Per fit, a number that makes its random keys (with ``seed``), e.g.
+        the bin index: the draws of a fit then do not depend on the other
+        fits run with it (exactly so on a CPU for fits of equal length; fits
+        padded to a longer one sum their points in another order). None: the
+        position of the fit in its group.
+    callback : callable or None
+        ``callback(i, result)`` for fit ``i`` (index into ``models``) as soon
+        as it is done (a JaxResults or the exception that stopped it).
     **options
         The options of :func:`~jstark.fitting.jaxfit.run_sampler` for
         blackjax-nuts (``chain_method`` is ignored: chains are vmapped).
@@ -151,20 +165,46 @@ def run_batch(models, sampler='blackjax-nuts', batch=None, **options):
         raise ValueError(f'Batched fits use blackjax-nuts, not {name}.')
     out = [None] * len(models)
     for g in group_models(models):
-        for i, r in zip(g, _run_group([models[i] for i in g], name, opts, batch)):
-            out[i] = r
+        def done(k, r, g=g):
+            out[g[k]] = r
+            if callback is not None:
+                callback(g[k], r)
+        _run_group([models[i] for i in g], name, opts, batch,
+                   seeds=None if seeds is None else [seeds[i] for i in g], done=done)
     return out
 
 
-def _run_group(models, name, opts, batch=None):
+def _fit_keys(seed, nb, nch, seeds):
+    """Warmup and sampling keys ``(nb, nchains, key)`` of the fits of a group."""
+    if seeds is None:
+        kw, ks = jax.random.split(jax.random.PRNGKey(seed))
+        return (jax.random.split(kw, nb * nch).reshape(nb, nch, -1),
+                jax.random.split(ks, nb * nch).reshape(nb, nch, -1))
+    kws, kss = [], []
+    for sd in seeds:
+        kw, ks = jax.random.split(jax.random.fold_in(jax.random.PRNGKey(seed), int(sd)))
+        kws.append(jax.random.split(kw, nch))
+        kss.append(jax.random.split(ks, nch))
+    return jnp.stack(kws), jnp.stack(kss)
+
+
+def _run_group(models, name, opts, batch=None, seeds=None, done=None):
+    """Sample the fits of one structure, ``batch`` per compiled call; ``done(k, result)`` for
+    fit ``k`` as soon as its call is finished. Returns the list of results."""
     import blackjax
     from .results import JaxResults
-    t0 = time.time()
     tpl = models[0]
     ps0 = tpl.prior_set
     data, hyper, fixed = stack_data(models)
     nb, nch = len(models), opts['nchains']
     depth, dense = opts['max_tree_depth'], bool(opts['dense_mass'])
+    bv = default_batch(nb) if batch is None else max(1, min(int(batch), nb))
+    results = [None] * nb
+
+    def finish(k, r):
+        results[k] = r
+        if done is not None:
+            done(k, r)
 
     def logd(z, args):
         d, h, f = args
@@ -175,40 +215,24 @@ def _run_group(models, name, opts, batch=None):
     vgj = jax.jit(jax.value_and_grad(lambda z, a: -logd(z, a)))
     hsj = jax.jit(jax.hessian(lambda z, a: -logd(z, a)))
     if opts['progress']:
-        print(f'{name}: {nb} fits batched; posterior maxima ({opts["nstart"]} starts each)', flush=True)
+        print(f'{name}: {nb} fits batched, {bv} per call; posterior maxima ({opts["nstart"]} '
+              'starts each)', flush=True)
 
-    # starting points and whitening, per fit (shared compiled functions)
-    ok, z0s, Ls, cs, starts, errors = [], [], [], [], [], {}
-    for b, m in enumerate(models):
+    def start_of(b):
+        """Whitened starting points, Cholesky factor, centre and record of fit b."""
         a = _take((data, hyper, fixed), b)
-        rng = np.random.default_rng(opts['seed'] + b)
-        try:
-            ld = (lambda q, a=a: logd(q, a))
-            z0, cov, centre, start = _initial_positions(
-                ld, m.prior_set, opts, rng, lp=lambda q, a=a: lpj(q, a),
-                vg=lambda q, a=a: vgj(q, a), hess=lambda q, a=a: hsj(q, a))
-            if cov is None:
-                best = z0[int(np.argmax([float(lpj(jnp.asarray(q), a)) for q in z0]))]
-                cov, start['hessian_positive_definite'] = laplace_covariance(
-                    ld, best, hess=lambda q, a=a: hsj(q, a))
-                centre = best
-        except Exception as exc:                   # this fit only
-            errors[b] = exc
-            continue
+        rng = np.random.default_rng(opts['seed'] + b if seeds is None else [opts['seed'], int(seeds[b])])
+        ld = (lambda q: logd(q, a))
+        z0, cov, centre, start = _initial_positions(
+            ld, models[b].prior_set, opts, rng, lp=lambda q: lpj(q, a),
+            vg=lambda q: vgj(q, a), hess=lambda q: hsj(q, a))
+        if cov is None:
+            best = z0[int(np.argmax([float(lpj(jnp.asarray(q), a)) for q in z0]))]
+            cov, start['hessian_positive_definite'] = laplace_covariance(
+                ld, best, hess=lambda q: hsj(q, a))
+            centre = best
         L = np.linalg.cholesky(cov)
-        ok.append(b)
-        z0s.append(np.linalg.solve(L, (z0 - centre).T).T)
-        Ls.append(L)
-        cs.append(centre)
-        starts.append(start)
-    tstart = time.time() - t0
-    results = [errors.get(b) for b in range(nb)]
-    if not ok:
-        return results
-    sel = jnp.asarray(ok)
-    args = jax.tree_util.tree_map(lambda a: a[sel], (data, hyper, fixed))
-    wargs = (args, jnp.asarray(np.stack(Ls)), jnp.asarray(np.stack(cs)))
-    u0 = jnp.asarray(np.stack(z0s))                 # (nfit, nchains, ndim)
+        return np.linalg.solve(L, (z0 - centre).T).T, L, centre, start
 
     def target(u, wa):
         a, L, c = wa
@@ -236,14 +260,9 @@ def _run_group(models, name, opts, batch=None):
 
     over_chains_w = jax.vmap(warm, in_axes=(0, 0, None))
     over_chains_s = jax.vmap(sample, in_axes=(0, 0, 0, 0, None))
-    key = jax.random.PRNGKey(opts['seed'])
-    kw, ks = jax.random.split(key)
-    nfit = len(ok)
-    bv = default_batch(nfit) if batch is None else max(1, min(int(batch), nfit))
-    kws = jax.random.split(kw, nfit * nch).reshape(nfit, nch, -1)
-    kss = jax.random.split(ks, nfit * nch).reshape(nfit, nch, -1)
+    KW, KS = _fit_keys(opts['seed'], nb, nch, seeds)
 
-    # fits mapped (bv at a time vmapped, the rest one after the other) inside one program
+    # bv fits vmapped per call (same shapes every call: one compilation)
     @jax.jit
     def warm_all(kws, u0, wargs):
         return jax.lax.map(lambda a: over_chains_w(*a), (kws, u0, wargs), batch_size=bv)
@@ -251,15 +270,6 @@ def _run_group(models, name, opts, batch=None):
     @jax.jit
     def sample_all(kss, state, step, inv, wargs):
         return jax.lax.map(lambda a: over_chains_s(*a), (kss, state, step, inv, wargs), batch_size=bv)
-
-    t = time.time()
-    with _stage(f'warmup, {nfit} fits, {bv} at once', opts, opts['nwarmup']):
-        state, step, inv = jax.block_until_ready(warm_all(kws, u0, wargs))
-    tw = time.time() - t
-    with _stage(f'sampling, {nfit} fits, {bv} at once', opts, opts['nsamples']):
-        o = jax.block_until_ready(sample_all(kss, state, step, inv, wargs))
-    ts = time.time() - t - tw
-    u, logdens, div, nsteps, acc = (np.asarray(v) for v in o)
 
     # parameter values and log-likelihoods of the draws (shared compiled function, chunked)
     npts = sum(int(v['t'].shape[1]) for v in data.values())
@@ -271,21 +281,60 @@ def _run_group(models, name, opts, batch=None):
         return x, ll
 
     valj = jax.jit(values)
-    # per fit: the shares of the group's times (they add up over the fits)
-    tsec = dict(time_start=tstart / nb, time_warmup=tw / nfit, time_sampling=ts / nfit)
-    for k, b in enumerate(ok):
-        z = cs[k] + u[k] @ Ls[k].T                  # (nchains, ndraws, ndim)
-        x, ll = valj(jnp.asarray(z.reshape(-1, z.shape[-1])), _take(args, k))
-        st = dict(starts[k])
-        if 'map' in st:
-            st['map'] = dict(zip(ps0.free, np.asarray(st['map'], float).tolist()))
-        for key_ in ('logdensity_start', 'logdensity_end'):
-            if key_ in st:
-                st[key_] = np.asarray(st[key_], float).tolist()
-        st['batch'] = dict(fits=nfit, vmapped=bv)
-        stats = dict(logdensity=logdens[k], diverging=div[k], num_steps=nsteps[k], accept=acc[k],
-                     step_size=np.asarray(step[k]))
-        timing = {kk[5:]: float(v) for kk, v in tsec.items()}
-        results[b] = JaxResults(name, ps0.free, np.asarray(x).reshape(z.shape), np.asarray(ll).reshape(z.shape[:2]),
-                                stats, settings=dict(opts, batched=True), start=st, timing=timing)
+    ncall = -(-nb // bv)
+    for c in range(ncall):
+        t0 = time.time()
+        ok, z0s, Ls, cs, starts = [], [], [], [], []
+        for b in range(c * bv, min((c + 1) * bv, nb)):
+            try:
+                u0, L, centre, start = start_of(b)
+            except Exception as exc:               # this fit only
+                finish(b, exc)
+                continue
+            ok.append(b)
+            z0s.append(u0)
+            Ls.append(L)
+            cs.append(centre)
+            starts.append(start)
+        if not ok:
+            continue
+        tstart = time.time() - t0
+        lanes = ok + [ok[-1]] * (bv - len(ok))      # padded with copies of the last fit
+        sel = jnp.asarray(lanes)
+        args = jax.tree_util.tree_map(lambda a: a[sel], (data, hyper, fixed))
+        pad = [len(ok) - 1] * (bv - len(ok))
+        wargs = (args, jnp.asarray(np.stack(Ls + [Ls[k] for k in pad])),
+                 jnp.asarray(np.stack(cs + [cs[k] for k in pad])))
+        u0 = jnp.asarray(np.stack(z0s + [z0s[k] for k in pad]))     # (bv, nchains, ndim)
+        t = time.time()
+        what = f'{len(ok)} fits' if bv > 1 else f'fit {ok[0] + 1}/{nb}'
+        try:
+            with _stage(f'warmup, {what}', opts, opts['nwarmup']):
+                state, step, inv = jax.block_until_ready(warm_all(KW[sel], u0, wargs))
+            tw = time.time() - t
+            with _stage(f'sampling, {what}', opts, opts['nsamples']):
+                o = jax.block_until_ready(sample_all(KS[sel], state, step, inv, wargs))
+        except Exception as exc:                   # the fits of this call
+            for b in ok:
+                finish(b, exc)
+            continue
+        ts = time.time() - t - tw
+        u, logdens, div, nsteps, acc = (np.asarray(v) for v in o)
+        # per fit: the shares of the call's times (they add up over the fits)
+        tsec = dict(start=tstart / len(ok), warmup=tw / len(ok), sampling=ts / len(ok))
+        for k, b in enumerate(ok):
+            z = cs[k] + u[k] @ Ls[k].T                  # (nchains, ndraws, ndim)
+            x, ll = valj(jnp.asarray(z.reshape(-1, z.shape[-1])), _take(args, k))
+            st = dict(starts[k])
+            if 'map' in st:
+                st['map'] = dict(zip(ps0.free, np.asarray(st['map'], float).tolist()))
+            for key_ in ('logdensity_start', 'logdensity_end'):
+                if key_ in st:
+                    st[key_] = np.asarray(st[key_], float).tolist()
+            st['batch'] = dict(fits=nb, vmapped=bv)
+            stats = dict(logdensity=logdens[k], diverging=div[k], num_steps=nsteps[k], accept=acc[k],
+                         step_size=np.asarray(step[k]))
+            finish(b, JaxResults(name, ps0.free, np.asarray(x).reshape(z.shape),
+                                 np.asarray(ll).reshape(z.shape[:2]), stats,
+                                 settings=dict(opts, batched=True), start=st, timing=dict(tsec)))
     return results

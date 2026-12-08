@@ -2397,6 +2397,57 @@ differences < ~1 nat between settings are not significant.
 - Conclusion: no method is right everywhere, and they fail in different
   places; comparing NS with NUTS+IS (plus Pareto k) tells which to doubt.
 
+### 5.19 JAX samplers: checkpoints and resume (2026-12-08)
+
+As juliet's dynesty `checkpoint_every` / `dynesty_resume`, for the three JAX
+samplers (`jaxfit/checkpoint.py`). User decisions: on by default
+(`checkpoint_every=600` s; `None` turns it off), NUTS warmup not split,
+batched spectroscopic fits resume per bin.
+
+- **File:** `jstark_jax_checkpoint.pkl` in the fit folder (in `JSTARK_FILES`,
+  so `overwrite=True` removes it), written atomically (`.tmp` + rename),
+  pickled pytrees after `jax.device_get`, with the sampler, its options and
+  the jax/blackjax/numpyro versions. Removed by `_jax_finish` once the
+  results are saved.
+- **Resume:** automatic. `_jax_prepare` checks a checkpoint of the same fit
+  (same fingerprint, as before) against the sampler and options: another
+  sampler, other options or other library versions raise (overwrite=True
+  discards it). Options that may change: `progress`, `checkpoint_every`,
+  and `max_steps` of blackjax-nss. Ctrl-C writes a checkpoint of the last
+  finished chunk/step and re-raises.
+- **blackjax-nss:** the Python loop over compiled steps saves the state (live
+  points, integrator), the dead-step infos, the key and the step count at
+  any step once due.
+- **NUTS** (`run_sampler`): saved once the starting points and whitening are
+  found (so the MAP search is not repeated), after the warmup (adapted state,
+  step size, inverse mass matrix), and then after every chunk of draws once
+  due. With checkpoints the draws are taken in `NUTS_CHUNKS = 10` scans over
+  slices of the per-chain keys, which are split up front exactly as before.
+  numpyro: `MCMC.warmup`, then `post_warmup_state = last_state` and
+  `run(state.rng_key, init_params=state.z)` per chunk (a new `MCMC` object
+  after a restart needs `init_params` to build its kernel). The warmup is one
+  compiled call in both libraries (blackjax's window adaptation is one
+  internal `lax.scan`; splitting it needs its private `_make_engine`), so a
+  crash during the warmup loses the warmup.
+- **Same draws:** a resumed run gives exactly the draws, log-likelihoods and
+  sampler statistics of an uninterrupted one (tested for blackjax/numpyro,
+  vectorized/sequential, NSS incl. lnZ, Ctrl-C). Without checkpoints the
+  draws are bit-identical to the code before this change (all samplers and
+  chain methods checked). Same device only (CPU and GPU differ in rounding).
+- **Batched bins** (`run_batch`, `SpectroscopicFit` with blackjax-nuts):
+  no sampler checkpoints; the fits of a group now run `batch` per compiled
+  call (the last call padded with copies, one compilation), and each fit is
+  handed to `callback` as soon as its call ends; `_run_batched` saves the bin
+  then. An interrupted run keeps every finished bin, and the next `run` skips
+  them (bin-level resume, as before). Random keys of a bin now come from its
+  index (`seeds`, `fold_in`), so a bin's draws do not depend on the bins run
+  with it or on `nproc` (exactly so on a CPU for bins of equal length; a bin
+  padded to a longer one sums in another order). This changes the draws of
+  batched spectroscopic fits compared with before (statistically the same);
+  `run_batch` without `seeds` keeps the old key scheme but its per-call
+  compilation also changes the rounding (the old `lax.map` over the whole
+  group compiled differently).
+
 ## 6. Open issues and next steps
 
 - [x] Phase 2: `SpectroscopicFit` (per bin, all datasets covering it,
