@@ -1565,7 +1565,16 @@ cores; vmap over bins is Phase 4). `plots()` raises for JAX fits (Phase 3).
   (t, y, e, X, ramp_x, N, index per dataset), `jstark_jax_priors.json`
   (complete priors in order), `jstark_jax_posteriors.npz`,
   `jstark_jax_diagnostics.ecsv`, and the usual summary/diagnostics/residual
-  files. `overwrite` works as for juliet (same fingerprint: loaded, also with
+  files. For reading by eye (2026-12-08): `jstark_jax_priors.dat` (juliet's
+  `priors.dat` layout: name, distribution, comma-separated hyperparameters)
+  and `jstark_jax_posteriors.dat` (juliet's `posteriors.dat`, written by
+  `juliet.utils.writepp`: median, upper and lower 68% interval, juliet's
+  derived rows such as `p_`/`b_`/`inc_` from r1/r2; header comment with the
+  sampler, and lnZ for NSS). juliet's order-statistic quantiles differ
+  slightly from `jstark_summary.ecsv` (interpolated percentiles); below
+  ~20 draws juliet's quantiles fail and the file falls back to percentiles
+  of the free parameters. Not named `priors.dat`/`posteriors.dat` so they are
+  never mistaken for juliet's files. `load` writes them for older JAX fits. `overwrite` works as for juliet (same fingerprint: loaded, also with
   other sampler settings; a run of the other JAX sampler is replaced).
   `BroadbandFit.load` rebuilds the JAX model from these (non-linear
   functions passed again, as for juliet).

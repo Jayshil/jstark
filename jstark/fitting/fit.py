@@ -35,7 +35,7 @@ JULIET_FILES = ('lc.dat', 'rvs.dat', 'priors.dat', 'LM_lc_regressors.dat', 'GP_l
 JSTARK_FILES = ('jstark_fit.json', 'jstark_summary.ecsv', 'jstark_diagnostics.ecsv',
                 'jstark_residuals.npz', 'jstark_nonlinear.npz', 'jstark_rv_diagnostics.ecsv',
                 'jstark_jax_posteriors.npz', 'jstark_jax_diagnostics.ecsv', 'jstark_jax_inputs.npz',
-                'jstark_jax_priors.json')
+                'jstark_jax_priors.json', 'jstark_jax_priors.dat', 'jstark_jax_posteriors.dat')
 # Samplers of the JAX models (jstark.fitting.jaxfit); every other sampler name goes to juliet
 JAX_SAMPLERS = ('blackjax-nuts', 'numpyro-nuts', 'blackjax-nss')
 # juliet.fit options that change the JAX model too
@@ -47,6 +47,35 @@ _MODEL_OPTIONS = ('light_travel_delay', 'stellar_radius', 'ta', 'ecclim', 'pl', 
 _LONG_CADENCE = 9.5 / 1440.
 # Column of array regressors of non-linear functions while the dataset is clipped and binned
 _NL_ARRAY = 'nonlinearinput'
+
+
+def posteriors_to_text(post, priors, pl=0., pu=1.):
+    """juliet's ``posteriors.dat`` text (``juliet.utils.writepp``): name, median, upper and
+    lower 68% credible interval of every free parameter, with juliet's derived rows (``p_``,
+    ``b_``, ``inc_`` from ``r1``/``r2``, ``a_`` from ``rho``, ``ecc_``/``omega_`` from
+    ``ecosomega``/``esinomega`` ...). ``pl``, ``pu``: radius-ratio limits of r1/r2. When
+    juliet cannot compute its quantiles (a few draws only), the free parameters alone, from
+    percentiles."""
+    import io
+    from juliet.utils import writepp
+    class _Buffer(io.StringIO):
+        def close(self):                   # writepp closes its file
+            pass
+
+    buf = _Buffer()
+    try:
+        writepp(buf, {'posterior_samples': post, 'pl': float(pl), 'pu': float(pu)}, priors)
+        return buf.getvalue()
+    except Exception:                      # juliet's quantiles fail for very few draws
+        pass
+    out = ['# {0:18} \t \t {1:12} \t \t {2:12} \t \t {3:12}'.format(
+        'Parameter Name', 'Median', 'Upper 68 CI', 'Lower 68 CI')]
+    for k, v in post.items():
+        if k != 'unnamed' and k != 'loglike':
+            lo, md, hi = np.percentile(np.asarray(v, float), [15.865, 50., 84.135])
+            out.append('{0:18} \t \t {1:.10f} \t \t {2:.10f} \t \t {3:.10f}'.format(
+                k, md, hi - md, md - lo))
+    return '\n'.join(out) + '\n'
 
 
 def jax_sampler_name(name):
@@ -838,6 +867,8 @@ class BroadbandFit:
                 warnings.warn(line.replace('WARNING: ', ''))
         self.dataset, self.results, self.sampler = None, res, sampler
         self._evaluator = None
+        if new or not os.path.isfile(os.path.join(self.out_folder, 'jstark_jax_posteriors.dat')):
+            self._write_jax_posteriors_text()
         self._write_summary()
         return self.results
 
@@ -857,6 +888,25 @@ class BroadbandFit:
                for k, p in self.priors.items()}
         with open(os.path.join(self.out_folder, 'jstark_jax_priors.json'), 'w') as f:
             json.dump(pri, f, indent=1)
+        self._write_jax_priors_text()
+
+    def _write_jax_priors_text(self):
+        """``jstark_jax_priors.dat``: the priors as juliet's ``priors.dat`` (name,
+        distribution, comma-separated hyperparameters), for reading by eye."""
+        with open(os.path.join(self.out_folder, 'jstark_jax_priors.dat'), 'w') as f:
+            f.write(f'# {"Parameter":<26s} {"Distribution":<14s} Hyperparameters\n')
+            f.write(priors_to_text(self.priors))
+
+    def _write_jax_posteriors_text(self):
+        """``jstark_jax_posteriors.dat``: median and 68% credible interval of every free
+        parameter (and juliet's derived ones), as juliet's ``posteriors.dat``."""
+        post = dict(self.results.posteriors['posterior_samples'])
+        pl, pu = (self.jax_model.pl, self.jax_model.pu) if self.jax_model is not None else (0., 1.)
+        head = [f'# {self.sampler}: {self.results.nchains} chains x {self.results.ndraws} draws']
+        if self.results.lnZ is not None:
+            head.append(f'# lnZ = {self.results.lnZ:.4f} +- {self.results.lnZerr:.4f}')
+        with open(os.path.join(self.out_folder, 'jstark_jax_posteriors.dat'), 'w') as f:
+            f.write('\n'.join(head) + '\n' + posteriors_to_text(post, self.priors, pl, pu))
 
     def _check_eclipse_timing(self, fit_kwargs):
         """juliet reads ``t_secondary_p<n>`` for eclipses only when ``light_travel_delay``
@@ -998,6 +1048,14 @@ class BroadbandFit:
         self.results = JaxResults.load(folder)
         self.dataset = None
         self.record = rec
+        # fits from before the text files existed: write them (as juliet writes posteriors.dat)
+        try:
+            if not os.path.isfile(os.path.join(folder, 'jstark_jax_priors.dat')):
+                self._write_jax_priors_text()
+            if not os.path.isfile(os.path.join(folder, 'jstark_jax_posteriors.dat')):
+                self._write_jax_posteriors_text()
+        except OSError as exc:
+            warnings.warn(f'Could not write the prior/posterior text files: {exc}')
         return self
 
     @staticmethod
