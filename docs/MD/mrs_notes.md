@@ -907,3 +907,123 @@ min): the MRS spectra moved by +11 ppm on average (rms 4) from the MRS-only join
 - Possible next steps (user's call): data-driven LRS linearity correction (Dyrek et al. 2024)
   for 5-6.3 um; a per-sub-band offset / systematic error when interpreting; why 1C and the 2A
   red end depart from LRS; commit the jstark changes.
+
+## 13. Noise budget of the MRS spectra vs photon noise and the ETC (2026-12-07, night)
+
+Scripts (`MRS/scripts/`): `noise_budget.py <kind>` (per bin: pipeline error e, fitted jitter,
+residual rms, depth error from a Fisher matrix with the fit's own model and e alone =
+"photon", with sqrt(e^2 + sigma_w^2) = "white"), `etc_mrs.py` (pandeia 2026.7, env gentso,
+`mrs_ts`, FASTR1, 30 groups, 1 integration; PHOENIX 5050 K / 4.5 normalised to Ks = 5.541;
+default background; IFU aperture radius 0.5/0.7/1.0/1.5" for ch1-4), `etc_compare.py <kind>`.
+Outputs `Outputs/joint/noise/`. PandExo has no MRS mode; pandeia is its engine.
+
+Median per sub-band, depth error per bin (ppm):
+
+| sub | photon (pipeline e) | ETC | fit, LD fixed | fit, LD free (final) | ETC e/int vs pipeline e |
+| --- | --- | --- | --- | --- | --- |
+| 1A | 37 | 71 | 56 | 102 | 1.95x |
+| 1B | 33 | 73 | 58 | 95 | 2.2x |
+| 1C | 33 | 66 | 64 | 101 | 2.0x |
+| 2A | 46 | 75 | 73 | 103 | 1.6x |
+| 2B | 53 | 89 | 93 | 111 | 1.7x |
+| 2C | 52 | 82 | 102 | 120 | 1.6x |
+| 3A | 53 | 87 | 103 | 122 | 1.6x |
+| 3B | 67 | 106 | 110 | 126 | 1.6x |
+| 3C | 81 | 126 | 175 | 183 | 1.6x |
+| 4A | 185 | 425 | 449 | 498 | 2.3x |
+| 4B | 642 | 1183 | 1106 | 1114 | 1.9x |
+
+- Pipeline errors = Poisson noise of the collected electrons (DN/s x CRDS gain, ramp factor
+  1.2) in ch1-2 (ratio 0.99-1.06); background / read noise on top in ch3-4.
+- Achieved / photon: 2.1-3.0 (LD free), 1.6-2.2 (LD fixed). Two parts: (1) white excess per
+  integration, sigma_w / e = 1.2-1.9 (total noise 1.5-2.1x photon in ch1-3; already in 2.8-s
+  group differences, section 5); (2) free LD per bin: x1.6-1.8 in ch1, x1.15-1.4 in ch2,
+  <= x1.1 beyond (LD fixed: fit = white Fisher expectation, 0.99-1.03).
+- Red noise small: rms of binned residuals / white expectation 1.0-1.2 at 6, 11, 23 min.
+- ETC: per-integration relative noise ~2x the pipeline errors (also above the achieved
+  residual rms), because it collects 1.3-2.0x fewer electrons than our slice extraction
+  (aperture, throughput model, gain conversion) and carries excess-noise factors (shot 1.3,
+  read 1.23) plus cube-aperture background subtraction. Achieved errors: 0.8-1.4x ETC with LD
+  fixed, 1.2-1.5x with LD free.
+- Gain: CRDS selects jwst_miri_gain_0054 (4.22 e/DN) for MIRIFUSHORT SHORT but 0007 (5.5) for
+  MEDIUM/LONG, 0006/0033 (5.5/4.84) for MIRIFULONG (same context jwst_1639): the electron
+  counts and "photon noise" are uncertain by ~25% in variance; a lower true gain would turn
+  part of the excess into photon noise.
+
+## 14. MIRI LRS data-driven linearity: what works and what does not (2026-12-08)
+
+The user asked for an opt-in data-driven linearity correction for the LRS short end and wants it
+to stay opt-in (never a default for MIRI or any instrument). Scripts are in hd189/LRS/scripts
+(`lin_step0_cubes.py` to `lin_step4_levelmodel.py`); outputs are in
+hd189/LRS/Outputs/linearity.
+
+**Validation.** For each detector row, the transit depth is measured separately from each
+group increment (inc1 to inc3; 4 groups after lastframe). The flux is the box sum of columns
+31-41 minus 11 x the median of columns 26-28 and 44-46. If the response is linear, all three
+increments give the same depth.
+
+- **Background subtraction is essential.** Without it, inc2 is 200-500 ppm low at 7.5-10.5
+  um.
+- **With background subtraction, the CRDS-only increments agree** at 6-10.5 um (to within
+  about 1 sigma, ~15 ppm). The CRDS linearity is therefore fine there.
+- **At 5-6 um the depth drops with accumulated charge.** For 5.25-5.5 um the depths are 23405,
+  23068 and 22417 ppm for inc1 to inc3. The drop is steeper than a quadratic would give.
+
+**Curvature-based corrections fail.** Both versions fit the out-of-transit mean ramp with
+s_m = s - a s^2 (jstark `DataLinearity` step):
+
+- **Per pixel.** The core and wing corrections do not cancel, because brighter-fatter charge
+  stays inside the aperture. The slope depth at 6.5-10.5 um rises by about 400 ppm, and inc3
+  moves away from the other increments.
+- **Per row (aperture-tied).** Each row's net curvature is applied as one fractional correction
+  to all of its pixels. Even with background subtraction, the depth at 6.5-10.5 um still rises
+  by +400-470 ppm, and the increments spread.
+
+Reason: the aperture sum keeps a ramp curvature of about 1.5% at 6.5-10.5 um. That curvature
+scales linearly with flux, so it does not bias the depth. Curvature measured out of transit
+therefore says nothing about the flux response.
+
+**Per-pixel lower saturation threshold also fails** (`lin_step3_threshold.py`). Dropping groups
+above a raw level per pixel makes the core and the wings use different groups, which again
+breaks the brighter-fatter balance. The depth then keeps rising as the threshold is lowered,
+with no plateau.
+
+**What works: a transit-calibrated response function** (`lin_step4_levelmodel.py`). The model
+is
+
+    depth_{row,k} = delta_row * (1 - A (L_{row,k} / 5e4)^p)
+
+- L is the raw level of the brightest aperture pixel at the middle of increment k.
+- A and p are shared by all rows (one detector-level function); delta_row is free for each row.
+- The fit uses rows 330-391 (5.0-7.6 um).
+
+Results:
+
+- The best power is p ~ 6 (A = 0.097, chi2 = 436 for 123 dof; p = 5 and p = 8 are close).
+- The loss sets in steeply above about 30k raw DN. Inc1 is unbiased (f < 0.3%), and only the
+  later increments lose signal.
+- For the ramp slope (jwst high-S/N weighting), f_eff is about 2.5% at 5.25-5.5 um, 1% at
+  5.5-5.75 um, 0.6% at 5.75-6 um and 0.2% at 6-6.5 um.
+- The final LRS spectrum divided by (1 - f_eff), for p = 6:
+
+  | um        | LRS   | corrected | MRS        |
+  |-----------|-------|-----------|------------|
+  | 5.00-5.25 | 22908 | 23875     | 23947 ± 47 |
+  | 5.25-5.50 | 23178 | 23788     | 23756 ± 52 |
+  | 5.50-5.75 | 23504 | 23778     | 23982 ± 38 |
+  | 5.75-6.00 | 23721 | 23853     | 23922 ± 48 |
+  | 6.00-6.25 | 23612 | 23677     | 23839 ± 51 |
+
+  The p-dependence is ±60 ppm at 5.0-5.5 um and ±50 ppm beyond. The residual MRS - LRS
+  differences of 70-200 ppm are the same size as in the clean range (6.5-6.75 um: +180 ppm).
+
+The correction acts like a wavelength-dependent dilution. It can be applied in the fit as a
+fixed or Gaussian-prior juliet `mdilution` = 1 - f_eff for each bin, without touching the data.
+**User decision (2026-12-08).** The response-function approach is not pursued for now. The
+per-pixel `DataLinearity` Stage 1 step was removed from jstark, because it fails this
+validation. The removal covered `jstark/reduction/linearity.py`, its tests, the
+`data_linearity` step in Stage 1 and in the MIRI recipe, and the reduction user-guide section.
+The LRS spectrum stays as it was, clean only at 6.3-10.5 um. The analysis scripts
+(lin_step*.py, run_lin_step0.sh), their logs and Outputs/linearity (3.9 GB of ramp cut-outs)
+were deleted from hd189/LRS at the user's request. The script names quoted above are for the
+record only.
