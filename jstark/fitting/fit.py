@@ -25,6 +25,7 @@ from .priors import (build_priors, check_groups, expand_group_options, expand_gr
                      gp_variables, model_report, normalise_priors, priors_to_text, stray_priors,
                      JAX_ONLY_GP)
 from .utils import b_to_inc, rho_to_ar, phase_curve_quantities
+from .maps import EclipseMap, expand_pixel_priors, map_from_fit
 from ..extraction.metrics import p2p_sigma
 
 __all__ = ['BroadbandFit', 'ExpRamp', 'NonLinear', 'red_noise_beta', 'JULIET_FILES']
@@ -372,6 +373,19 @@ class BroadbandFit:
         days)``. Use it with long bins or exposures (there is a warning
         from about 10 min).
 
+    planet_map : EclipseMap, dict or None
+        Eclipse mapping (JAX samplers only; :mod:`jstark.fitting.maps`): the planet's
+        emission as a spherical-harmonic map, ``EclipseMap(lmax=2)`` for planet ``p1``
+        or ``{'p1': EclipseMap(...)}``. Its free parameters are the map values at the
+        map's pixels: give one prior for all of them, ``pix_p1`` (e.g.
+        ``lognormal_prior(6e-3, 3e-3)`` or ``('loguniform', [1e-6, 3e-2])``), or
+        ``pix0_p1`` ... (with a dataset suffix for per-dataset maps). Datasets the
+        pixel priors apply to get the model ``star (with transit if limb-darkening
+        priors name them) + planet map`` instead of ``fp`` / phase-curve priors, which
+        must not be given for them. The eclipse time follows from ``t0`` and the
+        orbit (no ``t_secondary``); ``light_travel_delay=True, stellar_radius=...``
+        delays the planet's light. Results: :meth:`planet_map`.
+
     Examples
     --------
     >>> lcs = {'V1': LightCurves.from_photometry(f1), 'V2': LightCurves.from_photometry(f2)}
@@ -383,7 +397,7 @@ class BroadbandFit:
     def __init__(self, datasets, priors=None, out_folder='broadband', linear=None, gp=None,
                  ramp=None, gp_kernel='matern', ld_laws='quadratic', nuisance=None,
                  standardise=True, clip=None, max_nan_frac=0.5, bin_time=None, supersample=None,
-                 verbose=True, non_linear=None, groups=None, rvs=None):
+                 verbose=True, non_linear=None, groups=None, rvs=None, planet_map=None):
         if not datasets:
             raise ValueError('No datasets given.')
         self.datasets = {}
@@ -439,7 +453,11 @@ class BroadbandFit:
         self.standardise = standardise
         self.max_nan_frac = max_nan_frac
         self.verbose = verbose
-        self.user_priors, self.aliases = expand_group_priors(normalise_priors(priors), self.groups, names)
+        self.planet_maps = self._check_planet_map(planet_map)
+        upri = normalise_priors(priors)
+        if self.planet_maps:
+            upri = expand_pixel_priors(upri, self.planet_maps)
+        self.user_priors, self.aliases = expand_group_priors(upri, self.groups, names)
         self.nuisance = self._expand_nuisance(nuisance)
         self.dataset = self.results = None
         self.sampler = None
@@ -449,6 +467,22 @@ class BroadbandFit:
     # ------------------------------------------------------------------
     # Inputs
     # ------------------------------------------------------------------
+    @staticmethod
+    def _check_planet_map(planet_map):
+        """``{planet tag: EclipseMap}`` from the ``planet_map`` option."""
+        if planet_map is None:
+            return {}
+        if isinstance(planet_map, EclipseMap):
+            return {'p1': planet_map}
+        if isinstance(planet_map, dict):
+            out = {}
+            for k, v in planet_map.items():
+                if not re.fullmatch(r'p\d+', str(k)):
+                    raise ValueError(f'planet_map key {k!r}: use planet tags (p1, p2, ...).')
+                out[str(k)] = EclipseMap.from_spec(v)
+            return out
+        raise ValueError('planet_map: an EclipseMap or {planet: EclipseMap}.')
+
     def _check_non_linear(self, non_linear, names):
         """``{dataset: {'function', 'regressor' (list of names or array), 'multiplicative'}}``."""
         if non_linear is None:
@@ -659,6 +693,8 @@ class BroadbandFit:
         for n, nl in self.non_linear.items():
             h.update(f"{n} {nl['multiplicative']} {_describe_function(nl['function'])}".encode())
             h.update(np.ascontiguousarray(self.data[n]['N'], float).tobytes())
+        for k, m in sorted(getattr(self, 'planet_maps', {}).items()):
+            h.update(f'map {k} {json.dumps(m.spec(), sort_keys=True)}'.encode())
         return h.hexdigest()
 
     def _juliet_files(self):
@@ -701,6 +737,7 @@ class BroadbandFit:
                                   if isinstance(fit_kwargs.get(k), (bool, int, float))},
                    rvs={n: int(v['t'].size) for n, v in self.rvs.items()},
                    supersample=self.supersample, groups=self.groups, aliases=self.aliases,
+                   planet_map={k: m.spec() for k, m in getattr(self, 'planet_maps', {}).items()},
                    non_linear={n: dict(zip(('function', 'source'), _describe_function(nl['function'])),
                                        multiplicative=nl['multiplicative'],
                                        regressor=nl['regressor'] if isinstance(nl['regressor'], list)
@@ -812,6 +849,9 @@ class BroadbandFit:
         name = jax_sampler_name(sampler)
         if name is not None:
             return self._fit_jax(name, overwrite, fit_kwargs)
+        if self.planet_maps:
+            raise ValueError(f'Eclipse maps (planet_map) need a JAX sampler ({", ".join(JAX_SAMPLERS)}); '
+                             f"juliet's {sampler} has no map model.")
         self._check_juliet_kernels(sampler)
         if (fit_kwargs.get('nthreads') or 1) > 1:
             for n, nl in self.non_linear.items():
@@ -1013,6 +1053,7 @@ class BroadbandFit:
         self.groups, self.aliases = rec.get('groups') or {}, rec.get('aliases') or {}
         functions = cls._reload_non_linear(rec, non_linear, self.groups)
         self.jax_model = self._evaluator = None
+        self.planet_maps = {k: EclipseMap.from_spec(v) for k, v in (rec.get('planet_map') or {}).items()}
         if jax_sampler_name(self.sampler):
             return self._load_jax(rec, functions)
         self.non_linear = {}
@@ -1231,6 +1272,7 @@ class BroadbandFit:
                     if np.size(v) > 1:
                         rows.append((f'{k}_{pl}', *q(v), 'derived'))
         rows += self._phase_curve_rows(q)
+        rows += self._map_rows()
         tab = Table(rows=rows, names=('name', 'median', 'err_plus', 'err_minus', 'kind'),
                     dtype=(str, float, float, float, str))
         lnz = self.results.posteriors.get('lnZ')
@@ -1312,6 +1354,63 @@ class BroadbandFit:
         n = max(np.size(v) for v in vals)
         vals = [np.broadcast_to(v, (n,)) if np.size(v) in (1, n) else v[:n] for v in vals]
         return phase_curve_quantities(*vals)
+
+    def model_comparison(self, evidence=True, save=True, **is_kwargs):
+        """BIC and (``evidence=True``) ``ln Z`` by importance sampling of a JAX NUTS fit.
+
+        ``bic = k ln n - 2 ln L_max`` with ``ln L_max`` from the best posterior draw refined
+        with L-BFGS; ``lnZ`` from :func:`jstark.fitting.jaxfit.evidence.importance_lnz`
+        (``is_kwargs``: ``nsamples``, ``df``, ``scale``, ``defensive``, ``seed``), with its
+        diagnostics (``ess``, ``max_weight``, ``pareto_k``: above 0.7 the estimate is
+        unreliable). Saved to ``<out_folder>/jstark_model_comparison.json``.
+        """
+        from .jaxfit import evidence as _ev
+        self._require()
+        if not jax_sampler_name(self.sampler):
+            raise ValueError('model_comparison() needs a fit with a JAX sampler.')
+        lnl, _ = _ev.max_loglike(self.jax_model, self.results)
+        out = _ev.bic(self.jax_model, self.results, lnl_max=lnl)
+        out['aic'] = 2. * out['k'] - 2. * lnl
+        if evidence:
+            out.update({f'is_{k}' if k != 'lnZ' else 'lnZ_is': v
+                        for k, v in _ev.importance_lnz(self.jax_model, self.results, **is_kwargs).items()})
+        if save:
+            with open(os.path.join(self.out_folder, 'jstark_model_comparison.json'), 'w') as f:
+                json.dump(out, f, indent=1)
+        return out
+
+    def planet_map(self, planet='p1', dataset=None, nsamples=2000, step=2.):
+        """Posterior of a fitted planet map (:class:`jstark.fitting.maps.MapPosterior`):
+        maps on a ``step``-degree grid, coefficients, hot-spot position and the
+        disk-integrated phase-curve quantities, for ``nsamples`` posterior draws."""
+        self._require()
+        key = (planet, dataset, nsamples, step)
+        cache = getattr(self, '_map_cache', None)
+        if cache is None or cache[0] is not self.results:
+            cache = self._map_cache = (self.results, {})
+        if key not in cache[1]:
+            cache[1][key] = map_from_fit(self, planet=planet, dataset=dataset, nsamples=nsamples, step=step)
+        return cache[1][key]
+
+    def _map_rows(self):
+        """Derived rows of every planet map: the disk-integrated phase curve (``fday``,
+        ``fnight``, ``fmax``, ``fmin``, ``pcamp`` in ppm; ``pcoffset``, ``pcoffmin`` in
+        degrees, as for Cowan & Agol), the hot spot (``hotspot_lon``, ``hotspot_lat``,
+        ``hotspot_lonmean`` in degrees; longitudes positive east), the map minimum
+        (``map_min``, ppm) and the area fraction below zero (``map_negfrac``)."""
+        rows = []
+        for pl in sorted(getattr(self, 'planet_maps', {}) or {}):
+            s = self.planet_map(pl).summary()
+            for k, label, unit in (('fday', 'fday', 'ppm'), ('fnight', 'fnight', 'ppm'),
+                                   ('fmax', 'fmax', 'ppm'), ('fmin', 'fmin', 'ppm'),
+                                   ('amp', 'pcamp', 'ppm'), ('offset', 'pcoffset', 'deg'),
+                                   ('offset_min', 'pcoffmin', 'deg'), ('hotspot_lon', 'hotspot_lon', 'deg'),
+                                   ('hotspot_lat', 'hotspot_lat', 'deg'),
+                                   ('hotspot_lonmean', 'hotspot_lonmean', 'deg'),
+                                   ('map_min', 'map_min', 'ppm'), ('map_negfrac', 'map_negfrac', '')):
+                name = f'{label}_{pl}' + (f'_{unit}' if unit else '')
+                rows.append((name, *s[k], 'derived'))
+        return rows
 
     def _phase_curve_rows(self, q):
         """Derived rows for every Cowan & Agol phase curve of the fit."""

@@ -10,7 +10,7 @@ import jax.numpy as jnp
 from jaxoplanet.core.kepler import kepler
 
 __all__ = ['G', 'conjunction_phase', 't_periastron', 't_secondary_from_t0',
-           't0_from_t_secondary', 'sky_separation', 'a_from_rho', 'reverse_bp',
+           't0_from_t_secondary', 'sky_separation', 'sky_position', 'a_from_rho', 'reverse_bp',
            'rv_keplerian', 'light_travel_times']
 
 G = 6.67408e-11          # juliet's value (m^3 kg^-1 s^-2)
@@ -73,6 +73,31 @@ def sky_separation(t, t0, per, a, cosi, ecc, w_rad, secondary=False):
     front = s_wf * sini > 0.
     d = jnp.where(front != secondary, d, _FAR)
     return d, jnp.arctan2(sinf, cosf)
+
+
+def sky_position(t, t0, per, a, cosi, ecc, w_rad):
+    """Position of the planet relative to the star, in stellar radii, at times ``t``.
+
+    Returns ``(X, Y, Z)`` with ``Z`` towards the observer (the planet is in front of
+    the star where ``Z > 0``): ``X = -r cos(w + f)``, ``Y = -r sin(w + f) cos i``,
+    ``Z = r sin(w + f) sin i``. The transit (``t0``, conjunction) is at ``w + f = 90
+    deg``; ``sqrt(X^2 + Y^2)`` is batman's separation (:func:`sky_separation`), with the
+    same Kepler solution and circular branch. The orbit normal is ``(0, sin i, cos i)``.
+    """
+    tp = t_periastron(t0, per, ecc, w_rad)
+    M = 2. * jnp.pi / per * (t - tp)
+    sinf, cosf = kepler(M, ecc)
+    frac = (t - tp) / per
+    fc = 2. * jnp.pi * (frac - jnp.trunc(frac))
+    circ = ecc <= _CIRCULAR
+    sinf = jnp.where(circ, jnp.sin(fc), sinf)
+    cosf = jnp.where(circ, jnp.cos(fc), cosf)
+    r = a * (1. - ecc ** 2) / (1. + ecc * cosf)
+    sw, cw = jnp.sin(w_rad), jnp.cos(w_rad)
+    s_wf = sinf * cw + cosf * sw
+    c_wf = cosf * cw - sinf * sw
+    sini = _safe_sqrt(1. - cosi ** 2)
+    return -r * c_wf, -r * s_wf * cosi, r * s_wf * sini
 
 
 def a_from_rho(rho, per):

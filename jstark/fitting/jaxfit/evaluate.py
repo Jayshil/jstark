@@ -52,6 +52,8 @@ class JaxEvaluator:
 
     def fit_type(self, name):
         c = self.model.config[name]
+        if c.get('map'):
+            return 'phasecurve' if c['law'] is not None else 'eclipse'
         return 'phasecurve' if c['traneclipse'] else ('eclipse' if c['eclipse'] else 'transit')
 
     def median_params(self, values=None):

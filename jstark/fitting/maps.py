@@ -1,0 +1,501 @@
+"""Eclipse maps: a planet whose dayside and nightside brightness vary over its surface.
+
+A planet's thermal emission is not uniform: the dayside is hotter than the nightside,
+and winds move the hottest region (the hot spot) away from the substellar point. The
+orbital phase curve measures how the disk-integrated brightness changes as the planet
+rotates (longitudes). During the eclipse the star's limb sweeps across the planet's
+disk, so ingress and egress also tell *where on the disk* the light comes from
+(longitudes and latitudes): eclipse mapping.
+
+jstark models the planet's surface as a spherical-harmonic map of degree ``lmax``
+(starry; Luger et al. 2019) and fits it with the JAX samplers (``blackjax-nuts``,
+``numpyro-nuts``, ``blackjax-nss``); juliet has no map model. The model is the
+physical sum of star and planet, ``F = F_star(t) + F_planet(t)``, with ``F_star`` the
+limb-darkened star with the transit (1 out of transit) and ``F_planet`` the map's flux,
+including its occultation by the star.
+
+**Pixel sampling** (as Hammond et al. 2024): the free parameters are the map values at
+``npix`` fixed points spread evenly over the planet ("pixels"); a fixed matrix turns
+them into the ``(lmax + 1)^2`` harmonic coefficients (least squares through the pixel
+values). Priors with positive support keep the map positive at the pixels. Map values
+are in units of the stellar flux: a map whose value is ``x`` everywhere gives a planet
+flux ``x``.
+
+Usage::
+
+    emap = EclipseMap(lmax=2)                                # 16 pixels
+    priors['pix_p1'] = lognormal_prior(6000e-6, 3000e-6)     # every pixel; or
+    priors['pix_p1'] = ('loguniform', [1e-6, 3e-2])
+    fit = BroadbandFit(lcs, priors=priors, planet_map=emap, ...)
+    fit.fit(sampler='blackjax-nuts')
+    fit.planet_map()          # MapPosterior: maps, hot spot, phase-curve quantities
+
+Coordinates and conventions: :mod:`jstark.fitting.jaxfit.emap`.
+"""
+import math
+import re
+
+import numpy as np
+
+__all__ = ['EclipseMap', 'lognormal_prior', 'default_npix', 'fibonacci_grid', 'expand_pixel_priors',
+           'MapPosterior', 'map_from_fit', 'brightness_temperature']
+
+
+def default_npix(lmax):
+    """Default number of pixels: ``ceil(16/9 (lmax + 1)^2)`` (16 for ``lmax = 2``, as
+    Hammond et al. 2024)."""
+    return int(math.ceil(16. / 9. * (lmax + 1) ** 2))
+
+
+def fibonacci_grid(n):
+    """``n`` nearly equal-area points on the sphere (Fibonacci lattice): ``(lat, lon)`` in
+    degrees, longitudes in (-180, 180]."""
+    k = np.arange(n) + 0.5
+    lat = np.degrees(np.arcsin(1. - 2. * k / n))
+    lon = (np.degrees(np.pi * (3. - math.sqrt(5.)) * np.arange(n)) + 180.) % 360. - 180.
+    return lat, lon
+
+
+_POLY = {}
+
+
+def _monomials(lmax):
+    return [(a, b, c) for d in range(lmax + 1) for a in range(d + 1) for b in range(d + 1 - a)
+            for c in [d - a - b]]
+
+
+def _poly_coefficients(lmax):
+    """Monomial coefficients of starry's harmonics on the unit sphere (rest frame), so
+    maps are evaluated with NumPy: every harmonic of degree <= lmax is a polynomial of
+    degree <= lmax in (x, y, z). Fitted once per lmax to jaxoplanet's values (exact to
+    rounding; checked)."""
+    if lmax not in _POLY:
+        from .jaxfit.emap import basis_matrix
+        rng = np.random.default_rng(12345)
+        mon = _monomials(lmax)
+        n = 4 * len(mon) + 50
+        lat = np.degrees(np.arcsin(rng.uniform(-1, 1, n)))
+        lon = rng.uniform(-180, 180, n)
+        B = basis_matrix(lmax, lat, lon)
+        M = _monomial_matrix(mon, lat, lon)
+        C, *_ = np.linalg.lstsq(M, B, rcond=None)
+        err = np.max(np.abs(M @ C - B))
+        if err > 1e-9 * max(1., np.max(np.abs(B))):
+            raise RuntimeError(f'Polynomial form of the harmonics failed (error {err:.2e}).')
+        _POLY[lmax] = (mon, C)
+    return _POLY[lmax]
+
+
+def _monomial_matrix(mon, lat, lon):
+    la, lo = np.radians(np.asarray(lat, float).ravel()), np.radians(np.asarray(lon, float).ravel())
+    x, y, z = np.cos(la) * np.sin(lo), np.sin(la), np.cos(la) * np.cos(lo)
+    return np.stack([x ** a * y ** b * z ** c for a, b, c in mon], axis=1)
+
+
+def lognormal_prior(mean, sd):
+    """Log-normal prior with the given mean and standard deviation (of the value, not of
+    its logarithm): ``('lognormal', [mu, sigma])`` of ``ln x``."""
+    s2 = math.log(1. + (sd / mean) ** 2)
+    return ('lognormal', [math.log(mean) - 0.5 * s2, math.sqrt(s2)])
+
+
+class EclipseMap:
+    """Settings of a planet map.
+
+    Parameters
+    ----------
+    lmax : int
+        Degree of the spherical-harmonic expansion (``(lmax + 1)^2`` coefficients).
+    npix : int or None
+        Number of pixels (free parameters); default :func:`default_npix`. At least the
+        number of coefficients.
+    grid : (lat, lon) or None
+        Your pixel positions in degrees (default: :func:`fibonacci_grid`).
+    margin : float
+        Minutes added around each eclipse to the windows where the occultation is
+        computed (plus three times the prior width of ``t0`` and ``P``). Parameters
+        that move an eclipse out of the windows are rejected.
+    order : int
+        Order of starry's numerical integral for occultations (20: better than 1e-4 ppm).
+    uniform_eclipse : bool
+        Control model without eclipse mapping: the map's disk-integrated phase curve
+        (the same model freedom as the map) with the eclipse of a uniformly bright disk,
+        ``F_rot(t) x visible fraction`` (the eclipse of a Fourier phase-curve model).
+        Compared with the map (``False``), it tells whether the eclipse shape carries
+        spatial information.
+    positive : str
+        ``'pixels'`` (default, as Hammond et al. 2024): positivity only through the
+        pixel priors; the harmonic map, a least-squares fit through the pixel values,
+        can dip below zero between pixels (``map_negfrac`` in the summary).
+        ``'grid'``: in addition, maps negative on a 3-degree grid are penalised in the
+        likelihood by ``-1/2 sum (v / 1 ppm)^2`` over the negative values ``v``: a steep but
+        smooth wall (a hard rejection stopped the optimiser and NUTS when most starting
+        points were negative, as with log-uniform pixels). Zero for positive maps.
+    transform : str
+        How the samplers move the (positive) pixels. ``'softplus'`` (default):
+        ``x = lo + scale * softplus(z)``, linear above ``scale`` and logarithmic below.
+        The data constrain only ``(lmax + 1)^2`` combinations of the pixels, which are
+        linear in the pixels; with more pixels than that, the free directions are flat
+        planes in linear coordinates but curved valleys in log coordinates, where NUTS
+        needs ~1000 steps per draw. ``'log'``: the usual log transform (fine for
+        ``npix = (lmax + 1)^2``). The priors are the same either way.
+    scale : float or None
+        Softplus scale (pixel units); default a quarter of the prior median (log-normal:
+        ``exp(mu)``, log-uniform: ``sqrt(lo hi)``).
+    """
+
+    def __init__(self, lmax=2, npix=None, grid=None, margin=30., order=20, uniform_eclipse=False,
+                 positive='pixels', transform='softplus', scale=None):
+        self.lmax = int(lmax)
+        if self.lmax < 0:
+            raise ValueError('lmax must be >= 0.')
+        if grid is not None:
+            lat, lon = (np.asarray(v, float).ravel() for v in grid)
+            if npix is not None and int(npix) != lat.size:
+                raise ValueError(f'npix={npix} but the grid has {lat.size} points.')
+        else:
+            lat, lon = fibonacci_grid(default_npix(self.lmax) if npix is None else int(npix))
+        self.lat, self.lon = lat, lon
+        self.npix = lat.size
+        if self.npix < self.ncoef:
+            raise ValueError(f'npix={self.npix} is less than the {self.ncoef} coefficients of lmax={self.lmax}.')
+        self.margin, self.order = float(margin), int(order)
+        self.uniform_eclipse = bool(uniform_eclipse)
+        if positive not in ('pixels', 'grid'):
+            raise ValueError("positive: 'pixels' or 'grid'.")
+        self.positive = positive
+        if transform not in ('softplus', 'log'):
+            raise ValueError("transform: 'softplus' or 'log'.")
+        self.transform = transform
+        self.scale = None if scale is None else float(scale)
+        if self.scale is not None and not self.scale > 0:
+            raise ValueError('scale must be positive.')
+        self._y2p = None
+
+    def softplus_scales(self, priors, planet='p1'):
+        """``{pixel name: softplus scale}`` for the PriorSet (empty with ``transform='log'``)."""
+        if self.transform != 'softplus':
+            return {}
+        out = {}
+        pat = re.compile(rf'^pix\d+_{planet}(_.*)?$')
+        for name, p in priors.items():
+            if not pat.match(name):
+                continue
+            kind, h = (p['distribution'], p['hyperparameters']) if isinstance(p, dict) else p
+            kind, h = str(kind).lower(), np.atleast_1d(np.asarray(h, float))
+            if self.scale is not None:
+                sc = self.scale
+            elif kind == 'lognormal':
+                sc = 0.25 * np.exp(h[0])
+            elif kind == 'loguniform':
+                sc = 0.25 * np.sqrt(h[0] * h[1])
+            else:
+                continue
+            if kind in ('lognormal', 'loguniform'):
+                out[name] = float(sc)
+        return out
+
+    @property
+    def ncoef(self):
+        return (self.lmax + 1) ** 2
+
+    def spec(self):
+        """JSON-able settings (``from_spec`` rebuilds the object)."""
+        return dict(lmax=self.lmax, npix=self.npix, lat=self.lat.tolist(), lon=self.lon.tolist(),
+                    margin=self.margin, order=self.order, uniform_eclipse=self.uniform_eclipse,
+                    positive=self.positive, transform=self.transform, scale=self.scale)
+
+    @classmethod
+    def from_spec(cls, d):
+        if isinstance(d, cls):
+            return d
+        return cls(lmax=d['lmax'], grid=(d['lat'], d['lon']), margin=d.get('margin', 30.),
+                   order=d.get('order', 20), uniform_eclipse=d.get('uniform_eclipse', False),
+                   positive=d.get('positive', 'pixels'), transform=d.get('transform', 'log'),
+                   scale=d.get('scale'))
+
+    def __repr__(self):
+        u = ', uniform_eclipse=True' if self.uniform_eclipse else ''
+        u += ", positive='grid'" if self.positive == 'grid' else ''
+        u += ", transform='log'" if self.transform == 'log' else ''
+        return f'EclipseMap(lmax={self.lmax}, npix={self.npix}{u})'
+
+    def positivity_grid(self, step=3.):
+        """``(npoints, ncoef)`` basis on the grid used by ``positive='grid'``."""
+        lat, lon = _grid(step)
+        LA, LO = np.meshgrid(lat, lon, indexing='ij')
+        return self.basis(LA.ravel(), LO.ravel())
+
+    def pixel_names(self, planet='p1', suffix=''):
+        return [f'pix{k}_{planet}{suffix}' for k in range(self.npix)]
+
+    def basis(self, lat, lon):
+        """``(npoints, ncoef)`` map values of the harmonics at ``lat``, ``lon`` (degrees)."""
+        mon, C = _poly_coefficients(self.lmax)
+        return _monomial_matrix(mon, lat, lon) @ C
+
+    @property
+    def Y2P(self):
+        """``(npix, ncoef)``: pixel values of the harmonics."""
+        if self._y2p is None:
+            self._y2p = self.basis(self.lat, self.lon)
+            rank = np.linalg.matrix_rank(self._y2p)
+            if rank < self.ncoef:
+                raise ValueError(f'The pixel grid constrains only {rank} of the {self.ncoef} '
+                                 'harmonics; use more or other pixels.')
+        return self._y2p
+
+    @property
+    def P2Y(self):
+        """``(ncoef, npix)``: harmonic coefficients from pixel values (pseudo-inverse)."""
+        return np.linalg.pinv(self.Y2P)
+
+    def coefficients(self, pixels):
+        """Harmonic coefficients of pixel values (``(..., npix)`` -> ``(..., ncoef)``)."""
+        return np.asarray(pixels) @ self.P2Y.T
+
+    def values(self, y, lat, lon):
+        """Map values at ``lat``, ``lon`` (degrees) for coefficients ``y`` (``(..., ncoef)``)."""
+        lat, lon = np.broadcast_arrays(np.asarray(lat, float), np.asarray(lon, float))
+        B = self.basis(lat.ravel(), lon.ravel())
+        return (np.asarray(y) @ B.T).reshape(np.shape(y)[:-1] + lat.shape)
+
+
+def expand_pixel_priors(priors, maps):
+    """Replace ``pix_<planet>[_<datasets>]`` by one prior per pixel
+    (``pix0_<planet>...``, ``pix1_...``) and check that every pixel has a prior.
+
+    ``maps``: ``{planet: EclipseMap}``. Returns the new prior dict (order kept).
+    """
+    out = {}
+    for k, v in priors.items():
+        parts = k.split('_')
+        if parts[0] == 'pix' and len(parts) >= 2:
+            pl = parts[1]
+            if pl not in maps:
+                raise ValueError(f'Prior {k}: no planet_map for {pl} (planet_map={{{pl!r}: EclipseMap(...)}}).')
+            sfx = '_'.join(parts[2:])
+            for name in maps[pl].pixel_names(pl, '_' + sfx if sfx else ''):
+                out.setdefault(name, v)
+        else:
+            out[k] = v
+    for pl, m in maps.items():
+        sfxs = {'_'.join(k.split('_')[2:]) for k in out
+                if k.split('_')[0].startswith('pix') and k.split('_')[0][3:].isdigit()
+                and k.split('_')[1:2] == [pl]}
+        if not sfxs:
+            raise ValueError(f'planet_map for {pl} but no pixel priors: give pix_{pl} (one prior for '
+                             f'all {m.npix} pixels) or pix0_{pl} ... pix{m.npix - 1}_{pl}.')
+        for s in sfxs:
+            need = m.pixel_names(pl, '_' + s if s else '')
+            missing = [n for n in need if n not in out]
+            if missing:
+                raise ValueError(f'Pixel priors missing: {missing}.')
+            extra = [k for k in out if k.split('_')[0].startswith('pix') and k.split('_')[0][3:].isdigit()
+                     and k.split('_')[1:2] == [pl] and '_'.join(k.split('_')[2:]) == s
+                     and int(k.split('_')[0][3:]) >= m.npix]
+            if extra:
+                raise ValueError(f'Priors of pixels the map does not have ({m.npix} pixels): {extra}.')
+    return out
+
+
+# ----------------------------------------------------------------------------
+# Posterior maps
+# ----------------------------------------------------------------------------
+def _grid(step):
+    lat = np.arange(-90. + step / 2., 90., step)
+    lon = np.arange(-180. + step / 2., 180., step)
+    return lat, lon
+
+
+class MapPosterior:
+    """Posterior of a planet map (from :meth:`BroadbandFit.planet_map`).
+
+    Attributes
+    ----------
+    emap : EclipseMap
+    y : ndarray
+        ``(ndraw, ncoef)`` harmonic coefficients (stellar-flux units).
+    pixels : ndarray
+        ``(ndraw, npix)`` pixel values.
+    inc, p : ndarray
+        Orbital inclination (degrees) and radius ratio per draw.
+    lat, lon : ndarray
+        The grid (degrees) of :attr:`maps`.
+    maps : ndarray
+        ``(ndraw, nlat, nlon)`` map values (stellar-flux units).
+    quantities : dict
+        Per draw (degrees, stellar-flux units): ``hotspot_lon``, ``hotspot_lat`` (map
+        maximum), ``hotspot_lonmean`` (maximum of the latitude-averaged map,
+        ``cos(lat)`` weights), ``map_min``, ``map_negfrac`` (area fraction below 0) and
+        the disk-integrated phase curve: ``fday`` (at the eclipse), ``fnight`` (at the
+        transit), ``fmax``, ``fmin``, ``amp``, ``offset`` (phase of the maximum before
+        the eclipse, degrees, positive east), ``offset_min`` (minimum before the
+        transit), as :func:`jstark.fitting.utils.phase_curve_quantities`.
+    """
+
+    def __init__(self, emap, pixels, inc, p, step=2.):
+        self.emap = emap
+        self.pixels = np.atleast_2d(np.asarray(pixels, float))
+        self.y = emap.coefficients(self.pixels)
+        self.inc, self.p = np.asarray(inc, float), np.asarray(p, float)
+        self.lat, self.lon = _grid(step)
+        LA, LO = np.meshgrid(self.lat, self.lon, indexing='ij')
+        self._B = emap.basis(LA.ravel(), LO.ravel())
+        self.maps = (self.y @ self._B.T).reshape(len(self.y), self.lat.size, self.lon.size)
+        self.quantities = self._quantities()
+
+    # ------------------------------------------------------------------
+    def _quantities(self):
+        q = {}
+        m = self.maps
+        nd = len(m)
+        flat = m.reshape(nd, -1)
+        i = np.argmax(flat, axis=1)
+        LA, LO = np.meshgrid(self.lat, self.lon, indexing='ij')
+        la0, lo0 = LA.ravel()[i], LO.ravel()[i]
+        # refine on a local grid of 0.05 deg around the grid maximum
+        d = np.arange(-2., 2.0001, 0.05)
+        dla, dlo = (v.ravel() for v in np.meshgrid(d, d, indexing='ij'))
+        hl, hn = np.zeros(nd), np.zeros(nd)
+        mon, C = _poly_coefficients(self.emap.lmax)
+        for s in range(0, nd, 100):
+            e = min(nd, s + 100)
+            la = np.clip(la0[s:e, None] + dla[None], -90., 90.)
+            lo = lo0[s:e, None] + dlo[None]
+            Bl = (_monomial_matrix(mon, la, lo) @ C).reshape(e - s, d.size ** 2, -1)
+            v = np.einsum('ijk,ik->ij', Bl, self.y[s:e])
+            k = np.argmax(v, axis=1)
+            r = np.arange(e - s)
+            hl[s:e], hn[s:e] = la[r, k], (lo[r, k] + 180.) % 360. - 180.
+        q['hotspot_lat'], q['hotspot_lon'] = hl, hn
+        # latitude-averaged (cos lat weights) longitude profile, 0.05 deg in longitude
+        lon_f = np.arange(-180., 180., 0.05)
+        w = np.cos(np.radians(self.lat))
+        w = w / w.sum()
+        LAf, LOf = np.meshgrid(self.lat, lon_f, indexing='ij')
+        Bf = self.emap.basis(LAf.ravel(), LOf.ravel()).reshape(self.lat.size, lon_f.size, -1)
+        Bmean = np.einsum('i,ijk->jk', w, Bf)
+        prof = self.y @ Bmean.T
+        q['hotspot_lonmean'] = lon_f[np.argmax(prof, axis=1)]
+        self.lon_profile = (lon_f, prof)
+        area = np.cos(np.radians(LA))
+        q['map_min'] = flat.min(axis=1)
+        q['map_negfrac'] = np.sum((m < 0) * area[None], axis=(1, 2)) / area.sum()
+        q.update(self._phase_curve())
+        return q
+
+    def phase_curve(self, phase):
+        """``(ndraw, nphase)`` disk-integrated planet flux (no occultation) at orbital
+        phases (0: transit, 0.5: eclipse)."""
+        import jax
+        import jax.numpy as jnp
+        from .jaxfit import emap as _em
+        ph = jnp.asarray(np.asarray(phase, float))
+        f = jax.jit(jax.vmap(lambda y, i: _em.phase_curve(y, i, ph)))
+        return np.asarray(f(jnp.asarray(self.y), jnp.asarray(np.radians(self.inc))))
+
+    def _phase_curve(self, n=1441):
+        ph = np.linspace(0., 1., n, endpoint=False)
+        Fx = self.phase_curve(np.r_[ph, 0.5, 0.])
+        F, fday, fnight = Fx[:, :n], Fx[:, n], Fx[:, n + 1]
+        imax, imin = np.argmax(F, axis=1), np.argmin(F, axis=1)
+        rows = np.arange(len(F))
+
+        def refine(i):
+            y0, y1, y2 = F[rows, (i - 1) % n], F[rows, i], F[rows, (i + 1) % n]
+            den = y0 - 2. * y1 + y2
+            dd = np.where(den != 0, 0.5 * (y0 - y2) / np.where(den != 0, den, 1.), 0.)
+            return ph[i] + dd / n
+        wrap = lambda x: (x + 180.) % 360. - 180.  # noqa: E731
+        pmax, pmin = refine(imax), refine(imin)
+        return dict(fday=fday, fnight=fnight, fmax=F[rows, imax], fmin=F[rows, imin],
+                    amp=F[rows, imax] - F[rows, imin], offset=wrap((0.5 - pmax) * 360.),
+                    offset_min=wrap((1. - pmin) * 360.))
+
+    # ------------------------------------------------------------------
+    def summary(self):
+        """``{name: (median, +err, -err)}`` of the quantities (ppm for fluxes)."""
+        out = {}
+        for k, v in self.quantities.items():
+            s = 1e6 if k in ('fday', 'fnight', 'fmax', 'fmin', 'amp', 'map_min') else 1.
+            lo, md, hi = np.percentile(v * s, [15.865, 50., 84.135])
+            out[k] = (md, hi - md, md - lo)
+        return out
+
+    def median_map(self):
+        return np.median(self.maps, axis=0)
+
+    def sd_map(self):
+        return np.std(self.maps, axis=0)
+
+    def temperature_maps(self, wave, response=None, teff_star=None, stellar_flux=None, nsamples=None):
+        """Brightness-temperature maps ``(ndraw, nlat, nlon)`` in K.
+
+        A map value ``v`` (planet-to-star flux of a uniform planet that bright) is the
+        intensity ratio ``v / p^2``; the planet's band-integrated Planck intensity is
+        that ratio times the star's (blackbody at ``teff_star``, or ``stellar_flux`` on
+        ``wave``), inverted for the temperature. ``wave`` in micron; ``response``:
+        bandpass throughput (default flat, photon-weighted).
+        """
+        idx = slice(None) if nsamples is None else slice(0, int(nsamples))
+        ratio = self.maps[idx] / (self.p[idx, None, None] ** 2)
+        return brightness_temperature(ratio, wave, response=response, teff_star=teff_star,
+                                      stellar_flux=stellar_flux)
+
+
+def _planck(wave_um, T):
+    h, c, k = 6.62607015e-34, 2.99792458e8, 1.380649e-23
+    lam = np.asarray(wave_um) * 1e-6
+    x = h * c / (lam * k * np.asarray(T, float)[..., None])
+    return 2. * h * c ** 2 / lam ** 5 / np.expm1(np.clip(x, 1e-12, 700.))
+
+
+def brightness_temperature(intensity_ratio, wave, response=None, teff_star=None, stellar_flux=None,
+                           tgrid=None):
+    """Brightness temperature (K) of a planet/star band-integrated intensity ratio.
+
+    ``wave`` (micron) and ``response`` define the band (photon-weighted: ``lambda x
+    response``); the star is a blackbody at ``teff_star`` or ``stellar_flux`` (any
+    unit proportional to its intensity) on ``wave``. Vectorised by interpolating the
+    band-integrated Planck function on a temperature grid. NaN for ratios <= 0.
+    """
+    wave = np.asarray(wave, float)
+    resp = np.ones_like(wave) if response is None else np.asarray(response, float)
+    wgt = resp * wave
+    if stellar_flux is None:
+        if teff_star is None:
+            raise ValueError('Give teff_star or stellar_flux.')
+        star = _planck(wave, teff_star)
+    else:
+        star = np.asarray(stellar_flux, float)
+    band = lambda f: np.trapezoid(f * wgt, wave, axis=-1) / np.trapezoid(wgt, wave)  # noqa: E731
+    Istar = band(star)
+    T = np.geomspace(50., 2e4, 4000) if tgrid is None else np.asarray(tgrid, float)
+    IB = band(_planck(wave, T))
+    r = np.asarray(intensity_ratio, float) * Istar
+    out = np.interp(np.log(np.clip(r, 1e-300, None)), np.log(IB), T, left=np.nan, right=np.nan)
+    return np.where(r > 0, out, np.nan)
+
+
+def map_from_fit(fit, planet='p1', dataset=None, nsamples=2000, step=2., seed=0):
+    """:class:`MapPosterior` of a fitted map (``dataset``: whose pixel priors and orbit
+    to use when they are per dataset; default the first dataset with the map)."""
+    import jax
+    import jax.numpy as jnp
+    maps = getattr(fit, 'planet_maps', None) or {}
+    if planet not in maps:
+        raise ValueError(f'This fit has no planet map for {planet}.')
+    m = fit.jax_model
+    names = [dataset] if dataset is not None else m.names
+    ds = next((n for n in names if any('map' in q and q['tag'] == planet
+                                       for q in m.config[n]['planets'])), None)
+    if ds is None:
+        raise ValueError(f'No dataset with a map of {planet}.')
+    pp = next(q for q in m.config[ds]['planets'] if q.get('tag') == planet)
+    ev = fit.evaluator
+    x = ev.draws(nsamples)
+    n = int(planet[1:])
+    geo = jax.jit(jax.vmap(lambda q: m.geometry(m.params(q), ds, n)))(jnp.asarray(x))
+    pix = jax.jit(jax.vmap(lambda q: jnp.stack([m.params(q)[k] for k in pp['map']['names']])))(jnp.asarray(x))
+    return MapPosterior(maps[planet], np.asarray(pix), np.asarray(geo['inc']), np.asarray(geo['p']), step=step)

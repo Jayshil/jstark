@@ -15,6 +15,8 @@ juliet name         hyperparameters       distribution
 ``exponential``     ``a``                 gamma with shape ``a`` and scale 1
                                           (juliet uses ``scipy.stats.gamma``)
 ``modjeffreys``     ``turn, hi``          density 1 / (x + turn) on (0, hi)
+``lognormal``       ``mu, sigma``         log-normal: ``ln x`` normal(mu, sigma)
+                                          (JAX samplers only; not in juliet)
 ``fixed``           ``value``             not sampled
 ==================  ====================  ===================================
 
@@ -32,7 +34,7 @@ __all__ = ['PriorSet', 'KINDS']
 
 # distribution -> number of hyperparameters
 KINDS = {'uniform': 2, 'loguniform': 2, 'normal': 2, 'truncatednormal': 4, 'beta': 2,
-         'exponential': 1, 'modjeffreys': 2}
+         'exponential': 1, 'modjeffreys': 2, 'lognormal': 2}
 _ALIASES = {'jeffreys': 'loguniform'}
 _LOG_SQRT_2PI = 0.5 * np.log(2. * np.pi)
 
@@ -56,9 +58,16 @@ class PriorSet:
         juliet priors ``{name: {'distribution': ..., 'hyperparameters': ...}}``
         (the dict of :func:`jstark.fitting.priors.build_priors`). The order
         of the free parameters is the order of this dict, as in juliet.
+    softplus : dict or None
+        ``{name: scale}``: log-normal or log-uniform parameters sampled through
+        ``x = lo + scale * softplus(z)`` (``lo``: 0, or the lower limit of a
+        log-uniform prior) instead of the log transform. Linear for
+        ``x >> scale`` and logarithmic below, so linear constraints on sums of
+        many such parameters (eclipse-map pixels) are not curved valleys in
+        ``z``. The prior density is the same; only the sampled coordinate changes.
     """
 
-    def __init__(self, priors):
+    def __init__(self, priors, softplus=None):
         self.free, self.kinds, self.fixed = [], [], {}
         hyper = []
         for name, p in priors.items():
@@ -81,6 +90,20 @@ class PriorSet:
         # (ndim, 4): an array, so priors can differ between batched fits of the same structure
         self.hyper = np.asarray(hyper, float).reshape(self.ndim, 4)
         self.index = {n: i for i, n in enumerate(self.free)}
+        self.softplus = {}
+        for name, scale in (softplus or {}).items():
+            if name not in self.index:
+                continue
+            i = self.index[name]
+            if self.kinds[i] not in ('lognormal', 'loguniform'):
+                raise ValueError(f'Prior {name}: the softplus transform is for log-normal and '
+                                 f'log-uniform priors, not {self.kinds[i]}.')
+            if not float(scale) > 0:
+                raise ValueError(f'Prior {name}: the softplus scale must be positive.')
+            self.softplus[i] = float(scale)
+
+    def _softplus_lo(self, i, h):
+        return h[i, 0] if self.kinds[i] == 'loguniform' else 0.
 
     @staticmethod
     def _check(name, kind, h):
@@ -92,7 +115,7 @@ class PriorSet:
                 raise ValueError(f'Prior {name}: empty range {h.tolist()}.')
         if kind == 'loguniform' and not h[0] > 0:
             raise ValueError(f'Prior {name}: log-uniform needs a positive lower limit.')
-        if kind in ('normal', 'truncatednormal') and not h[1] > 0:
+        if kind in ('normal', 'truncatednormal', 'lognormal') and not h[1] > 0:
             raise ValueError(f'Prior {name}: sigma must be positive.')
         if kind in ('beta', 'modjeffreys') and not np.all(h[:2] > 0):
             raise ValueError(f'Prior {name}: hyperparameters must be positive.')
@@ -106,7 +129,11 @@ class PriorSet:
         xs, lj = [], 0.
         for i, kind in enumerate(self.kinds):
             zi, (a, b, c, d) = z[i], (h[i, 0], h[i, 1], h[i, 2], h[i, 3])
-            if kind == 'uniform':
+            if i in self.softplus:
+                s = self.softplus[i]
+                x = self._softplus_lo(i, h) + s * jax.nn.softplus(zi)
+                lj = lj + jnp.log(s) - jax.nn.softplus(-zi)
+            elif kind == 'uniform':
                 x = a + (b - a) * jax.nn.sigmoid(zi)
                 lj = lj + jnp.log(b - a) + _log_sigmoid_jac(zi)
             elif kind == 'loguniform':
@@ -129,6 +156,9 @@ class PriorSet:
             elif kind == 'modjeffreys':
                 x = b * jax.nn.sigmoid(zi)
                 lj = lj + jnp.log(b) + _log_sigmoid_jac(zi)
+            elif kind == 'lognormal':
+                x = jnp.exp(a + b * zi)
+                lj = lj + a + b * zi + jnp.log(b)
             xs.append(x)
         return (jnp.stack(xs) if xs else jnp.zeros(0)), lj
 
@@ -164,6 +194,10 @@ class PriorSet:
                 ok = (xi > 0) & (xi < b)
                 lp = jnp.where(ok, -jnp.log(jnp.where(ok, xi, 0.) + a) - jnp.log(jnp.log((a + b) / a)),
                                -jnp.inf)
+            elif kind == 'lognormal':
+                ok = xi > 0
+                lx = jnp.log(jnp.where(ok, xi, 1.))
+                lp = jnp.where(ok, -lx - jnp.log(b) - _LOG_SQRT_2PI - 0.5 * ((lx - a) / b) ** 2, -jnp.inf)
             out = out + lp
         return out
 
@@ -179,7 +213,10 @@ class PriorSet:
         for i, kind in enumerate(self.kinds):
             a, b, c, d = self.hyper[i]
             xi = float(x[i])
-            if kind == 'uniform':
+            if i in self.softplus:
+                u = max((xi - self._softplus_lo(i, self.hyper)) / self.softplus[i], 1e-300)
+                z[i] = u + np.log(-np.expm1(-u)) if u > 20 else np.log(np.expm1(u))
+            elif kind == 'uniform':
                 z[i] = _logit((xi - a) / (b - a))
             elif kind == 'loguniform':
                 z[i] = _logit((np.log(xi) - np.log(a)) / (np.log(b) - np.log(a)))
@@ -193,6 +230,8 @@ class PriorSet:
                 z[i] = np.log(xi)
             elif kind == 'modjeffreys':
                 z[i] = _logit(xi / b)
+            elif kind == 'lognormal':
+                z[i] = (np.log(xi) - a) / b
         return z
 
     def centre(self):
@@ -214,6 +253,8 @@ class PriorSet:
                 out[i] = max(a - 1., 0.5 * a)
             elif kind == 'modjeffreys':
                 out[i] = 0.5 * b
+            elif kind == 'lognormal':
+                out[i] = np.exp(a)
         return out
 
     def sample(self, rng, n):
@@ -237,6 +278,8 @@ class PriorSet:
                 out[:, i] = stats.gamma.ppf(u, a)
             elif kind == 'modjeffreys':
                 out[:, i] = a * (np.exp(u * np.log(b / a + 1)) - 1)
+            elif kind == 'lognormal':
+                out[:, i] = np.exp(stats.norm.ppf(u, a, b))
         return out
 
     def as_dict(self, x, fixed=None):

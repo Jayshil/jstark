@@ -37,3 +37,11 @@ Light-curve fitting
 .. automodapi:: jstark.fitting.jaxfit
    :no-inheritance-diagram:
    :no-main-docstr:
+
+.. automodapi:: jstark.fitting.maps
+   :no-inheritance-diagram:
+   :no-main-docstr:
+
+.. automodapi:: jstark.fitting.mapplots
+   :no-inheritance-diagram:
+   :no-main-docstr:

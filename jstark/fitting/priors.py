@@ -371,7 +371,8 @@ def model_report(priors, names):
     """What juliet will fit for each dataset, from the priors alone.
 
     Returns ``{name: {'transit': bool, 'eclipse': bool, 'phasecurve': bool,
-    'ld': bool}}`` and warns when a radius-ratio prior applies to a dataset
+    'ld': bool, 'map': bool}}`` (``map``: pixel priors of an eclipse map apply; JAX
+    samplers only) and warns when a radius-ratio prior applies to a dataset
     without limb-darkening priors (juliet then fits no transit for it, which
     is right for eclipse-only data and a mistake otherwise).
     """
@@ -379,9 +380,10 @@ def model_report(priors, names):
     for ds in names:
         ld = any(covers(priors, c, ds) for c in ('q1', 'u1', 'c1'))
         rp = _global_or_covers(priors, 'p', ds)
-        fp = _global_or_covers(priors, 'fp', ds)
-        pc = any(_global_or_covers(priors, c, ds) for c in ('phaseoffset', 'C1', 'D1'))
-        rep[ds] = dict(transit=ld, eclipse=fp, phasecurve=pc, ld=ld)
+        emap = _global_or_covers(priors, 'pix0', ds)
+        fp = _global_or_covers(priors, 'fp', ds) or emap
+        pc = any(_global_or_covers(priors, c, ds) for c in ('phaseoffset', 'C1', 'D1')) or emap
+        rep[ds] = dict(transit=ld, eclipse=fp, phasecurve=pc, ld=ld, map=emap)
         if rp and not ld:
             warnings.warn(f'Dataset {ds}: an Rp/R* prior applies but no limb-darkening prior names '
                           f'{ds}, so juliet will not fit a transit to it. Add q1_{ds}/q2_{ds} '

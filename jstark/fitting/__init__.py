@@ -19,6 +19,9 @@ SpectroscopicFit
     (parallel, resumable); results as a :class:`Spectrum` table.
 julietPlots
     Plots of a juliet fit (moved from ``jstark.jstark``).
+EclipseMap
+    Eclipse mapping: the planet as a spherical-harmonic map
+    (``BroadbandFit(planet_map=...)``, JAX samplers; :mod:`jstark.fitting.maps`).
 
 Priors: :func:`jstark.fitting.priors.build_priors` adds the nuisance priors
 of each dataset (flux offset, jitter, linear coefficients, GP); planet,
@@ -29,7 +32,9 @@ from .priors import build_priors, normalise_priors, model_report  # noqa: F401
 from .fit import BroadbandFit, red_noise_beta  # noqa: F401
 from .spectroscopic import SpectroscopicFit, Spectrum, restrict_priors, make_bins  # noqa: F401
 from .plots import julietPlots  # noqa: F401
+from .maps import EclipseMap, lognormal_prior  # noqa: F401
 
 __all__ = ['LightCurves', 'BroadbandFit', 'SpectroscopicFit', 'Spectrum', 'julietPlots',
            'restrict_priors', 'make_bins', 'build_priors', 'normalise_priors',
-           'model_report', 'as_lightcurves', 'check_name', 'red_noise_beta']
+           'model_report', 'as_lightcurves', 'check_name', 'red_noise_beta', 'EclipseMap',
+           'lognormal_prior']

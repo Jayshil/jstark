@@ -161,6 +161,9 @@ def laplace_covariance(logdens, z, max_sd=10., hess=None):
         hess = jax.jit(jax.hessian(lambda q: -logdens(q)))
     H = np.asarray(hess(jnp.asarray(z)), float)
     if not np.all(np.isfinite(H)):
+        warnings.warn('The Hessian of the log density at the maximum is not finite: NUTS runs '
+                      'without the Laplace whitening (unit scales), which can need very long '
+                      'trajectories. Check the model for NaN second derivatives.')
         return np.eye(len(z)), False
     H = 0.5 * (H + H.T)
     w, V = np.linalg.eigh(H)

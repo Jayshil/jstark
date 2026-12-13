@@ -790,3 +790,139 @@ Default settings: 4 chains, 1000 warmup steps and 1000 draws per chain.
 A GPU therefore helps most with long light curves (1e4 points or more) and
 large joint fits. For spectra of short light curves, a laptop CPU with
 ``nproc=4`` is nearly as fast.
+
+Eclipse mapping (JAX samplers)
+------------------------------
+
+A hot Jupiter's emission is not uniform: the dayside is hotter than the
+nightside, and winds move the hottest region (the *hot spot*) away from the
+substellar point. The phase curve measures how the disk-integrated brightness
+changes as the planet turns (longitudes only). During the eclipse, the edge of
+the star sweeps across the planet's disk, so the exact shapes of ingress and
+egress also tell *where on the disk* the light comes from, in longitude and
+latitude. Fitting them is eclipse mapping (Williams et al. 2006; Majeau et al.
+2012; de Wit et al. 2012; for WASP-43 b with MIRI, Hammond et al. 2024).
+
+jstark models the planet's surface as a spherical-harmonic map of degree
+``lmax`` with `starry <https://starry.readthedocs.io>`_ (Luger et al. 2019), as
+implemented in ``jaxoplanet.starry``, and fits it with the JAX samplers (juliet
+has no map model). The light curve is the physical sum ``F = star(t) +
+planet(t)``: the limb-darkened star with the transit (1 outside it), plus the
+map's flux, including its occultation by the star. The planet rotates once per
+orbit, with the substellar point at longitude 0 (circular orbit), longitudes
+positive east (the direction of rotation: an eastward hot spot is seen before
+the eclipse) and latitudes positive towards the orbit normal. Photometry cannot
+tell ``i`` from ``180 - i``, so the *sign* of a latitude is a convention; its
+size is measured.
+
+::
+
+    from jstark.fitting import BroadbandFit, EclipseMap, lognormal_prior
+
+    pri = {'P_p1': ('fixed', P), 't0_p1': ('normal', [t0, 0.01]),
+           'a_p1': ('uniform', [3, 7]), 'b_p1': ('uniform', [0, 1]),
+           'ecc_p1': ('fixed', 0.), 'omega_p1': ('fixed', 90.),
+           'p_p1': ('uniform', [0.1, 0.2]),
+           'q1_LRS': ('uniform', [0, 1]), 'q2_LRS': ('uniform', [0, 1]),
+           'pix_p1': lognormal_prior(6000e-6, 3000e-6)}    # one prior for every pixel
+    fit = BroadbandFit({'LRS': lc}, priors=pri, linear=['time', 'dy', 'ds'], ramp=1,
+                       planet_map=EclipseMap(lmax=2), out_folder='emap')
+    fit.fit(sampler='blackjax-nuts', light_travel_delay=True, stellar_radius=0.665)
+    fit.summary()                     # + fday, fnight, pcamp, pcoffset, hotspot_lon/lat, ...
+    mp = fit.planet_map()             # MapPosterior: maps, coefficients, hot spot per draw
+    fit.model_comparison()            # BIC and ln Z (importance sampling of the NUTS draws)
+
+**Pixel sampling.** The free parameters are the map's values at ``npix``
+points spread evenly over the planet (a Fibonacci grid; 16 for ``lmax=2`` by
+default, ``ceil(16/9 (lmax+1)^2)`` in general, or ``EclipseMap(npix=...,
+grid=(lat, lon))``), as in Hammond et al. (2024). A fixed matrix turns them into
+the ``(lmax + 1)^2`` harmonic coefficients (least squares through the pixel
+values). Map values are in units of the stellar flux: a map whose value is
+``x`` everywhere gives a planet flux ``x``. Give one prior for all pixels as
+``pix_p1`` (or ``pix0_p1`` ... separately, or ``pix_p1_<dataset>`` for a map per
+dataset); jstark adds none. ``lognormal`` (``ln x`` normal; JAX samplers only)
+is available, and ``lognormal_prior(mean, sd)`` gives it from the mean and
+standard deviation of the value. Positive priors keep the map positive at the
+pixels, but the harmonic map between pixels can dip below zero, and does so
+for broad priors (90-100 % of log-uniform prior maps, 1-4 % of log-normal ones): ``EclipseMap(positive='grid')``
+also penalises maps negative anywhere on a 3-degree grid (``-1/2 sum (v / 1
+ppm)^2`` over the negative values: a steep, smooth wall), and ``summary``
+reports ``map_negfrac``, the area fraction below zero.
+
+**How the pixels are sampled.** With more pixels than coefficients, the data
+constrain only ``(lmax + 1)^2`` linear combinations of the pixel values; the
+others are set by the prior. In the usual log coordinates such linear
+constraints become narrow curved valleys, which NUTS follows only with very
+short steps (~1000 per draw). By default jstark therefore samples each pixel
+as ``x = lo + s softplus(z)``: linear for ``x`` well above ``s`` and
+logarithmic below (``s``: a quarter of the prior median, or
+``EclipseMap(scale=...)``; ``lo``: the lower limit of a log-uniform prior, else
+0). This changes the coordinates the sampler moves in, not the prior.
+``EclipseMap(transform='log')`` gives the plain log transform.
+
+**No** ``fp``, ``C1``/``D1`` or ``t_secondary`` priors for a dataset with a map
+(an error says so): the map is the eclipse and the phase curve, and the eclipse
+time follows from ``t0`` and the orbit (``light_travel_delay=True,
+stellar_radius=...`` delays the planet's light, which matters for maps: 8.5 s
+and up to ~70 ppm for WASP-43 b). Limb-darkening priors give the dataset a
+transit as usual; without them it is an eclipse-only dataset. The occultation
+is computed only in windows around the eclipses (the map's ``margin``, 30 min,
+plus three prior widths of ``t0`` and ``P``); parameters that move an eclipse
+out of them are rejected.
+
+**Control model.** ``EclipseMap(lmax, uniform_eclipse=True)`` keeps the map's
+disk-integrated phase curve (the same model freedom) but eclipses it as a
+uniformly bright disk: the eclipse of a phase-curve model. The difference in
+BIC or ``ln Z`` between the map and this control measures the information in the
+shape of ingress and egress.
+
+**Results.** ``summary`` adds, per planet map: the disk-integrated phase-curve
+quantities as for Cowan & Agol (``fday``, ``fnight``, ``fmax``, ``fmin``,
+``pcamp`` in ppm; ``pcoffset``, ``pcoffmin`` in degrees), the hot spot
+(``hotspot_lon``, ``hotspot_lat``: maximum of the map; ``hotspot_lonmean``:
+maximum of the latitude-averaged map, ``cos(lat)`` weights), ``map_min`` and
+``map_negfrac``. :meth:`~jstark.fitting.BroadbandFit.planet_map` returns the
+posterior maps (``maps``, ``y``, ``pixels``, ``quantities``,
+``temperature_maps(wave, teff_star=...)`` for brightness temperatures).
+:mod:`jstark.fitting.mapplots` draws them::
+
+    from jstark.fitting import mapplots
+    mapplots.plot_map_summary(fit, wave=np.linspace(5.2, 10.5, 200), teff_star=4400)
+    mapplots.plot_disk(fit)                  # the map as seen at several phases
+    mapplots.plot_hotspot(fit); mapplots.plot_lon_profile(fit)
+    mapplots.plot_eclipse_signal(fit, 'LRS') # map minus uniform eclipse, with the data
+
+**Model comparison.** :meth:`~jstark.fitting.BroadbandFit.model_comparison` gives
+the BIC (``k ln n - 2 ln L_max``, with ``ln L_max`` from the best draw refined
+by L-BFGS), the AIC, and ``ln Z`` by importance sampling of the NUTS draws (a
+Student-t proposal at the posterior mean and covariance, with a wider defensive
+component), with its effective sample size, largest weight and Pareto ``k``
+(above 0.7 the estimate is unreliable). Importance sampling cannot find modes
+the chains missed.
+
+**Accuracy.** Against starry's analytic flux, the model is checked by
+brute-force integration of the map over the sky (better than 0.02 ppm of a
+5000 ppm planet during ingress, with the star 6 planet radii across), a uniform
+map reproduces juliet's eclipse to 1e-12 (also with the light-travel delay),
+and the rotational phase curve is computed exactly from ``2 lmax + 1``
+evaluations. One gradient of an 8400-point WASP-43 b light curve with ``lmax =
+2`` takes about 6 ms on an Apple M4 Pro.
+
+**WASP-43 b.** On the MIRI LRS phase curve (Bell's Eureka! v1 light curve, as
+in Hammond et al. 2024, and jstark's own reduction), an ``lmax = 2`` map with
+16 log-normal pixels gives a latitude-averaged hot spot 5-6 deg east (Hammond
+et al.: 7.75 +- 0.36), a hot-spot latitude consistent with zero (+-8 deg), and
+the same phase curve as a Cowan & Agol fit. A full fit (4 chains x 2000 steps)
+takes 1.3-2 h on the M4 Pro (34-60 leapfrog steps per draw). The map is
+preferred over its uniform-eclipse control by ``dlnZ`` ~ 22 on both light
+curves. About 40 % of that comes from the transit, though, not from the
+eclipse: the map frees ``a`` and ``b`` from the duration of a uniformly bright
+eclipse. Quote the improvement at ingress and egress when you claim a spatial
+signal.
+
+Choose pixel priors with care. Log-normal pixels (Hammond et al.: mean 6000,
+sd 3000 ppm) work. Log-uniform pixels over several decades (1 ppm to 3 %)
+make 90-100 % of prior maps negative somewhere, and with more pixels than
+coefficients their posterior could not be sampled on WASP-43 b: the
+directions the data leave free spread over all decades. Use them, if at all,
+with ``EclipseMap(npix=(lmax + 1)**2, transform='log')``.

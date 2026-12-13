@@ -7,7 +7,9 @@ non-linear functions, supersampling) and evaluates the same model as juliet:
 * per planet (``b_p<n>`` or ``r1_p<n>`` priors, in the order of the priors):
   a transit (limb-darkening priors name the dataset), an eclipse (an ``fp``
   prior applies), or both, with juliet's Cowan & Agol or sinusoidal phase
-  curve; planets add up as ``M = 1 + sum(planet - 1)``;
+  curve; or a planet map (pixel priors ``pix<k>_p<n>`` and ``maps``: eclipse
+  mapping, :mod:`.emap`), added to the star as ``transit + F_planet`` (no
+  juliet equivalent); planets add up as ``M = 1 + sum(planet - 1)``;
 * dilution and flux offset: ``(M D + 1 - D) / (1 + D mflux)``;
 * linear model ``+ sum theta_i x_i``; non-linear function (exponential ramp
   and/or yours), multiplicative or additive;
@@ -37,6 +39,9 @@ import jax.numpy as jnp
 
 from . import gp as _gp, orbit, planet
 from .priors import PriorSet
+
+#: width of the soft positivity wall of maps with ``positive='grid'`` (stellar-flux units)
+POSITIVITY_SCALE = 1e-6
 
 __all__ = ['JaxModel']
 
@@ -106,18 +111,26 @@ class JaxModel:
     pl, pu, ecclim, light_travel_delay
         juliet.fit options (radius-ratio limits of the r1/r2
         parametrisation, maximum eccentricity).
+    maps : dict or None
+        ``{planet tag: EclipseMap (or its spec dict)}``: planets with a map, used for
+        every dataset that pixel priors ``pix<k>_<tag>[_...]`` apply to.
     """
 
     def __init__(self, data, priors, ld_laws='quadratic', ramps=None, non_linear=None,
                  supersample=None, aliases=None, pl=0., pu=1., ecclim=1., light_travel_delay=False,
-                 stellar_radius=None, rvs=None, ta=None):
+                 stellar_radius=None, rvs=None, ta=None, maps=None):
         self.light_travel_delay = bool(light_travel_delay)
         if self.light_travel_delay and stellar_radius is None:
             raise ValueError('light_travel_delay needs stellar_radius (R*/Rsun), as in juliet.')
         self.stellar_radius = None if stellar_radius is None else float(stellar_radius)
         self.names = list(data)
         self.priors = dict(priors)
-        self.prior_set = PriorSet(self.priors)
+        from ..maps import EclipseMap
+        self.maps = {k: EclipseMap.from_spec(v) for k, v in (maps or {}).items()}
+        soft = {}
+        for tag, em in self.maps.items():
+            soft.update(em.softplus_scales(self.priors, tag))
+        self.prior_set = PriorSet(self.priors, softplus=soft)
         self.aliases = dict(aliases or {})
         self.pl, self.pu, self.ecclim = float(pl), float(pu), float(ecclim)
         self.ramps = {n: int((ramps or {}).get(n) or 0) for n in self.names}
@@ -141,7 +154,7 @@ class JaxModel:
               for n, v in fit.non_linear.items()}
         return cls(fit.data if data is None else data, fit.priors, ld_laws=fit._ld_string(),
                    ramps=fit.ramp, non_linear=nl, supersample=fit.supersample, aliases=fit.aliases,
-                   rvs=getattr(fit, 'rvs', None), **options)
+                   rvs=getattr(fit, 'rvs', None), maps=getattr(fit, 'planet_maps', None), **options)
 
     # ------------------------------------------------------------------
     # Structure (static)
@@ -222,15 +235,19 @@ class JaxModel:
 
         eclipse = applies('fp')
         sine, ca = applies('phaseoffset'), applies('C1')
+        has_map = {tag for tag in self.maps if _planet_suffix(P, 'pix0', inst, tag) is not None}
+        if has_map and (eclipse or sine or ca):
+            raise ValueError(f'Dataset {inst}: a planet map (pixel priors) and fp / phase-curve priors; '
+                             'the map is the eclipse and phase-curve model, give one or the other.')
         cfg = dict(transit=transit and not eclipse, eclipse=eclipse and not transit,
-                   traneclipse=transit and eclipse, sine=sine, ca=ca)
+                   traneclipse=transit and eclipse, sine=sine, ca=ca, map=bool(has_map))
         law, par, ld_names = self._limb_darkening(inst, law_given, self._single)
         cfg.update(law=law, ldpar=par, ld=ld_names)
         planets = []
-        if transit or eclipse:
+        if transit or eclipse or has_map:
             for i in self.planets:
                 tag = f'p{i}'
-                pp = dict(n=i, P=f'P_{tag}', t0=f't0_{tag}')
+                pp = dict(n=i, tag=tag, P=f'P_{tag}', t0=f't0_{tag}')
                 pp['efficient'] = f'r1_{tag}' in P
                 if pp['efficient']:
                     pp['r1'], pp['r2'] = f'r1_{tag}', f'r2_{tag}'
@@ -255,6 +272,16 @@ class JaxModel:
                     if cfg['sine']:
                         so = _planet_suffix(P, 'phaseoffset', inst, tag)
                         pp['phaseoffset'] = f'phaseoffset_{tag}{so or ""}'
+                if tag in has_map:
+                    em = self.maps[tag]
+                    sf = _planet_suffix(P, 'pix0', inst, tag)
+                    names = em.pixel_names(tag, sf)
+                    missing = [k for k in names if k not in P]
+                    if missing:
+                        raise ValueError(f'Dataset {inst}: no priors {missing} for the map of {tag}.')
+                    pp['map'] = dict(names=names, P2Y=jnp.asarray(em.P2Y), lmax=em.lmax, order=em.order,
+                                     margin=em.margin, uniform=em.uniform_eclipse,
+                                     Bpos=jnp.asarray(em.positivity_grid()) if em.positive == 'grid' else None)
                 planets.append(pp)
         cfg['planets'] = planets
         cfg['mdilution'] = 'mdilution_' + (_dataset_suffix(P, 'mdilution', inst) or inst)
@@ -309,7 +336,41 @@ class JaxModel:
             n, exp = ss
             off = np.linspace(-exp / 2., exp / 2., int(n))
             out['t_super'] = jnp.asarray(np.asarray(d['t'], float)[:, None] + off[None, :])
+        for pp in cfg['planets']:
+            if 'map' in pp:
+                out['win_' + pp['tag']] = jnp.asarray(self._map_window(pp, out.get('t_super', out['t'])))
         return out
+
+    def _prior_width(self, name):
+        p = self.priors.get(name)
+        if p is None:
+            return 0.
+        h = np.atleast_1d(np.asarray(p['hyperparameters'], float))
+        kind = str(p['distribution']).lower()
+        if kind in ('normal', 'truncatednormal'):
+            return float(h[1])
+        if kind in ('uniform', 'loguniform', 'jeffreys'):
+            return 0.5 * float(h[1] - h[0])
+        return 0.
+
+    def _map_window(self, pp, t):
+        """Indices (into ``t.ravel()``) of the points where the star can occult the map of
+        planet ``pp``: within the map's margin (plus three prior widths of ``t0`` and of
+        ``P`` times the number of orbits) of an eclipse at the prior centre."""
+        from . import emap as _em
+        ps = self.prior_set
+        pv = {k: jnp.asarray(v) for k, v in ps.as_dict(ps.centre()).items()}
+        P, t0, a, b, p, ecc, w = (float(v) for v in self._geometry(pv, pp))
+        wr = np.radians(w)
+        cosi = float(np.clip((b / a) * (1. + ecc * np.sin(wr)) / (1. - ecc ** 2), -1., 1.))
+        tt = np.asarray(t, float)
+        norb = float(np.max(np.abs(tt - t0)) / P) + 1.
+        margin = pp['map']['margin'] / 1440. + 3. * (self._prior_width(pp['t0'])
+                                                     + norb * self._prior_width(pp['P']))
+        if self.light_travel_delay:
+            margin += 2. * a * self.stellar_radius * orbit.R_SUN / orbit.C_LIGHT / 86400.
+        mask = _em.window_mask(tt, t0, P, a, cosi, ecc, wr, p, margin)
+        return np.flatnonzero(mask)
 
     # ------------------------------------------------------------------
     # Model
@@ -348,7 +409,7 @@ class JaxModel:
         return dict(P=P, t0=t0, p=p, a=a, b=b, inc=jnp.degrees(jnp.arccos(cosi)), ecc=ecc, w=w,
                     t_secondary=tsec)
 
-    def _planet(self, pv, inst, t, tt):
+    def _planet(self, pv, inst, t, tt, win=None):
         """``(M, valid)``: the sum of the planet models of a dataset before dilution
         (``1 + sum_i (planet_i - 1)``; 1 without planets) at times ``t`` (``tt``: the
         supersampled times, ``(n, nsuper)``, or ``t``), and False where juliet rejects
@@ -358,7 +419,7 @@ class JaxModel:
         valid = jnp.asarray(True)
         if cfg['planets']:
             u = None
-            if cfg['law'] is not None and (cfg['transit'] or cfg['traneclipse']):
+            if cfg['law'] is not None and (cfg['transit'] or cfg['traneclipse'] or cfg['map']):
                 u = planet.ld_coefficients(cfg['law'], [pv[k] for k in cfg['ld']], cfg['ldpar'])
             last_P = None
             for pp in cfg['planets']:
@@ -374,9 +435,19 @@ class JaxModel:
                 def mean_ss(x):
                     return x.mean(axis=-1) if x.ndim == 2 else x
 
-                if cfg['transit'] or cfg['traneclipse']:
+                if cfg['transit'] or cfg['traneclipse'] or (cfg['map'] and cfg['law'] is not None):
                     z, _ = orbit.sky_separation(tt, t0, P, a, cosi, ecc, wr, secondary=False)
                     tr = mean_ss(planet.transit_flux(cfg['law'], u, z.ravel(), p).reshape(z.shape))
+                if 'map' in pp:
+                    lc, ok = self._map_flux(pv, pp, t, tt, t0, P, a, cosi, ecc, wr, p,
+                                            None if win is None else win.get(pp['tag']))
+                    valid = valid & ok
+                    if cfg['law'] is not None:
+                        lc = tr + lc
+                    else:
+                        lc = 1. + lc
+                    M = M + lc - 1.
+                    continue
                 te = t                            # times of the eclipse model (and phase curves)
                 if cfg['eclipse'] or cfg['traneclipse']:
                     fp = pv[pp['fp']] if pp['fp'] is not None else 100e-6
@@ -411,6 +482,69 @@ class JaxModel:
                 M = M + lc - 1.
         return M, valid
 
+    def _map_penalty(self, pv):
+        """Soft positivity of maps with ``positive='grid'``: ``-1/2 sum (v / 1 ppm)^2`` over the
+        negative map values ``v`` on the grid, once per map. 0 for positive maps; a steep but
+        smooth wall otherwise, which optimisers and NUTS can follow back (a hard rejection
+        left them stuck when most starting points are negative)."""
+        out, seen = 0., set()
+        for n in self.names:
+            for pp in self.config[n].get('planets', []):
+                mp = pp.get('map')
+                if mp is None or mp['Bpos'] is None or tuple(mp['names']) in seen:
+                    continue
+                seen.add(tuple(mp['names']))
+                y = mp['P2Y'] @ jnp.stack([pv[k] for k in mp['names']])
+                v = jnp.minimum(mp['Bpos'] @ y, 0.) / POSITIVITY_SCALE
+                out = out - 0.5 * jnp.sum(v ** 2)
+        return out
+
+    def _map_flux(self, pv, pp, t, tt, t0, P, a, cosi, ecc, wr, p, win):
+        """Planet flux of a map (mean over sub-exposures) and whether its eclipse stays in
+        the windows (``win``: indices into the flattened ``tt``; None: no windows)."""
+        from . import emap as _em
+        mp = pp['map']
+        y = mp['P2Y'] @ jnp.stack([pv[k] for k in mp['names']])
+        te = tt
+        if self.light_travel_delay:
+            sini = jnp.sqrt(1. - cosi ** 2)
+            te = orbit.light_travel_times(tt.ravel(), t0, P, a, sini, ecc, wr,
+                                          self.stellar_radius).reshape(tt.shape)
+        if mp['uniform']:
+            # control model: the map's phase curve with a uniform-disk eclipse
+            rot = _em.rotational_flux(y, jnp.arccos(cosi), _em.rotation_angle(te.ravel(), t0, P), mp['lmax'])
+            z, _ = orbit.sky_separation(te.ravel(), t0, P, a, cosi, ecc, wr, secondary=True)
+            f, ok = (rot * planet.eclipse_visible(z, p)).reshape(te.shape), jnp.asarray(True)
+        else:
+            f, ok = _em.planet_flux(y, te, t0, P, a, cosi, ecc, wr, p, mp['lmax'], window=win, order=mp['order'])
+        return (f.mean(axis=-1) if f.ndim == 2 else f), ok
+
+    def map_parts(self, pv, inst, t, planet='p1'):
+        """Map model of one planet at times ``t`` (no supersampling), in three parts:
+        ``planet`` (the map's flux with its occultation), ``rotational`` (the same map
+        never occulted) and ``uniform`` (the rotational flux times the visible fraction of
+        a uniform disk: the eclipse of a phase-curve model with the same phase curve).
+        ``planet - uniform`` is the eclipse-mapping signal."""
+        from . import emap as _em
+        cfg = self.config[inst]
+        pp = next((q for q in cfg['planets'] if q.get('tag') == planet and 'map' in q), None)
+        if pp is None:
+            raise KeyError(f'Dataset {inst} has no map of {planet}.')
+        P, t0, a, b, p, ecc, w = self._geometry(pv, pp)
+        wr = jnp.radians(w)
+        cosi = jnp.clip((b / a) * (1. + ecc * jnp.sin(wr)) / (1. - ecc ** 2), -1., 1.)
+        t = jnp.asarray(t, float)
+        te = t
+        if self.light_travel_delay:
+            te = orbit.light_travel_times(t, t0, P, a, jnp.sqrt(1. - cosi ** 2), ecc, wr, self.stellar_radius)
+        mp = pp['map']
+        y = mp['P2Y'] @ jnp.stack([pv[k] for k in mp['names']])
+        f, _ = _em.planet_flux(y, te, t0, P, a, cosi, ecc, wr, p, mp['lmax'], window=None, order=mp['order'])
+        rot = _em.rotational_flux(y, jnp.arccos(cosi), _em.rotation_angle(te, t0, P), mp['lmax'])
+        z, _ = orbit.sky_separation(te, t0, P, a, cosi, ecc, wr, secondary=True)
+        from . import planet as _pl
+        return dict(planet=f, rotational=rot, uniform=rot * _pl.eclipse_visible(z, p))
+
     def planet_model(self, pv, inst, t):
         """Planet model of a dataset (before dilution, as ``components(...)['planet']``) at
         any times ``t`` (supersampled as the dataset)."""
@@ -433,7 +567,8 @@ class JaxModel:
         """
         cfg = self.config[inst]
         d = self.data[inst] if data is None else data
-        planet_only, valid = self._planet(pv, inst, d['t'], d.get('t_super', d['t']))
+        win = {k[4:]: v for k, v in d.items() if k.startswith('win_')}
+        planet_only, valid = self._planet(pv, inst, d['t'], d.get('t_super', d['t']), win)
         D, mf = pv[cfg['mdilution']], pv[cfg['mflux']]
         M = (planet_only * D + (1. - D)) / (1. + D * mf)
         linear = jnp.zeros_like(d['t'])
@@ -557,6 +692,7 @@ class JaxModel:
                 if m is not None:
                     ll = ll + 0.5 * jnp.sum(~m) * (_LOG2PI + np.log(_PAD_VARIANCE))
             valid = valid & c['valid']
+        ll = ll + self._map_penalty(pv)
         if self.rv_names:
             rd = self.rv_data if rv_data is None else rv_data
             for n in self.rv_names:

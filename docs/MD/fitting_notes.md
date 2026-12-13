@@ -2485,6 +2485,193 @@ double SHO with unrelated terms (two timescales). User decisions: amplitude
   both free, or fixed to the same value); with different priors per term,
   relabelled draws mix them, so keep such priors apart.
 
+### 5.21 Eclipse mapping with starry maps (2026-12-13)
+
+**Request and decisions (user, 2026-12-13).** Eclipse mapping for WASP-43 b
+(Hammond et al. 2024, AJ 168, 4, arXiv:2404.16488) with starry models from
+jaxoplanet. Decisions: pixel sampling; the physical form `F = star(t) +
+planet(t)` (not juliet's `T (1 + Fp vis)`); pixel priors passed by the user
+(no jstark default), Hammond's log-normal tested first, log-uniform meant as our
+default; 16 pixels by default for `lmax = 2`, settable; model comparison by BIC
+and NUTS + importance sampling (not NSS, whose lnZ bias is still pinned, 5.18).
+All phases run in one overnight session, with a report (HTML artifact, figures
+in `jwst-ers/Data/MIRI/reduction/fits/emap/report/`).
+
+**Hammond et al. 2024 (for reference).** Bell's Eureka! v1 white light curve
+(5-10.5 um, old wavelength solution), first 780 integrations trimmed; starry map
+`lmax = 2` fitted with the orbit (P fixed, e = 0) and systematics (linear in time,
+exponential ramp, linear in position and PSF width, error scaling), 16 pixels
+with log-normal priors (mean 6000, sd 3000 ppm), PyMC3; light-travel time
+included (8.5 s, up to ~70 ppm). Hot spot (latitude-averaged) 7.75 +- 0.36 deg
+east, latitude -10.72 (+4.14/-4.68) deg (sign not determined); eigenmapping
+(ThERESA, `lmax = 2`, 6 eigencurves) 7.5 +- 0.5; Fourier n = 2 phase curve 7.3
++- 0.4. Eclipse-mapping signal ~450 ppm peak (200 latitudinal, 250
+longitudinal).
+
+**Code.**
+- `jaxfit/emap.py`: `planet_flux` (starry `surface_light_curve` with the
+  star's position from the batman orbit, `orbit.sky_position`, new; star radius
+  `1/p` planet radii; rotation angle `theta = pi + 2 pi (t - t0)/P`; map
+  inclination = orbital inclination, obliquity 0); `rotational_flux` (exact:
+  the unocculted flux is a trigonometric polynomial of degree `lmax` in theta,
+  from `2 lmax + 1` evaluations); occultation only at fixed window points
+  (`window_mask`), parameters whose eclipse leaves the windows invalid;
+  `basis_matrix` (map values of each harmonic; pixel units = pi x starry
+  intensity, so a uniform map of value x has flux x); `phase_curve`.
+- `fitting/maps.py` (NumPy only): `EclipseMap(lmax, npix, grid, margin=30 min,
+  order=20, uniform_eclipse=False, positive='pixels')` (Fibonacci pixel grid,
+  `P2Y` = pseudo-inverse of `Y2P`, condition numbers 1.2-1.5 for lmax 1-5;
+  harmonics evaluated as fitted polynomials in x, y, z, equal to jaxoplanet to
+  2e-14), `expand_pixel_priors` (`pix_p1[_ds]` -> `pix0_p1 ...`; missing or
+  extra pixels raise), `lognormal_prior(mean, sd)`, `MapPosterior` (maps on a
+  grid, hot spot = map maximum refined to 0.05 deg, latitude-averaged hot-spot
+  longitude with cos(lat) weights, disk-integrated phase-curve quantities as
+  `phase_curve_quantities`, `map_min`, `map_negfrac`, brightness-temperature
+  maps), `brightness_temperature` (vectorised Planck inversion).
+- `jaxfit/priors.py`: `lognormal` distribution (JAX only).
+- `jaxfit/model.py`: `maps=` option; a dataset gets the map of planet `pN` when
+  pixel priors `pix<k>_pN[...]` apply to it (error with fp / C1 / phaseoffset
+  priors on the same dataset); `lc = transit + F_map` (or `1 + F_map` without
+  LD priors); windows per dataset in the data dict (`win_pN`), from the prior
+  centre plus 30 min plus three prior widths of t0 and of P x orbits (plus the
+  light-travel delay); `map_parts` (planet, rotational, uniform-disk eclipse);
+  `uniform_eclipse` control model; `positive='grid'` penalises maps negative on
+  a 3-degree grid (`_map_penalty`, soft wall of 1 ppm; first a hard rejection,
+  which failed on WASP-43 b, see below).
+- `fit.py`: `BroadbandFit(planet_map=EclipseMap | {'p1': ...})`, fingerprint and
+  `jstark_fit.json` record, `load`, `planet_map()`, map rows in `summary()`
+  (`fday`, `fnight`, `fmax`, `fmin`, `pcamp`, `pcoffset`, `pcoffmin`,
+  `hotspot_lon`, `hotspot_lat`, `hotspot_lonmean`, `map_min`, `map_negfrac`),
+  `model_comparison()` (BIC, AIC, IS lnZ -> `jstark_model_comparison.json`),
+  juliet samplers refuse maps. `priors.model_report` flags `map`.
+- `jaxfit/evidence.py`: `max_loglike` (best draw + L-BFGS), `bic`,
+  `importance_lnz` (mixture of t(5) at 1.5x the posterior covariance and a
+  defensive t(3) at 4.5x, weight 0.1; ESS, max weight, Pareto k).
+- `fitting/mapplots.py`: `plot_map`, `plot_map_summary`, `plot_disk` (the map
+  as seen at given phases), `plot_hotspot`, `plot_lon_profile`,
+  `eclipse_signal` / `plot_eclipse_signal` (map minus uniform eclipse, with the
+  binned data around each eclipse).
+- `evaluate.py`: `fit_type` of map datasets.
+
+**Conventions (verified, `test_emap.py`).** Longitude 0 = substellar point at
+every phase (circular orbit), longitude +90 = `n x s` (east = direction of
+rotation), latitude 90 = orbit normal `(0, sin i, cos i)`; checked at four
+phases against starry's sky intensity to 1e-14. An eastward hot spot (+30 deg)
+peaks at phase 0.4167 = 0.5 - 30/360. Eccentric orbits: uniform rotation with
+period P, substellar point at longitude 0 at the transit.
+
+**Sampling problems found in the first synthetic fit, and fixes (2026-12-13).**
+The first synthetic NUTS fit (8000 points, 16 pixels, 4 x 500 + 500) took 3.1 h
+at the maximum tree depth (965 leapfrog steps per draw) and did not mix (R-hat
+3.96; one chain stuck at ln L 78 with step size 1e-5, the others at different
+null-space pixel values). Two causes:
+1. starry's occultation has NaN *second* derivatives inside total occultation
+   (first derivatives fine), so the Hessian at the maximum was non-finite and
+   `laplace_covariance` silently fell back to the identity: NUTS ran unwhitened
+   (t0 width 1e-5 d next to pixel widths of order 1). Fixed in
+   `emap.planet_flux` (fully occulted points get a dummy position clear of the
+   star and the value 0; flux and gradient unchanged), test
+   `test_hessian_finite_through_the_eclipse`; `laplace_covariance` now warns
+   when the Hessian is not finite.
+2. 16 pixels / 9 coefficients: 7 directions are prior-only and the 9 data
+   constraints are linear in the pixels; in log coordinates those are curved
+   valleys. New `PriorSet(priors, softplus={name: scale})`: `x = lo + s
+   softplus(z)` (lo = 0 for log-normal, the lower limit for log-uniform),
+   Jacobian `log s + log sigmoid(z)`; same prior density (normalisation
+   checked). `EclipseMap(transform='softplus' (default) | 'log', scale=None ->
+   a quarter of the prior median)`; old records load with `'log'`.
+
+**Accuracy (Phase 0).**
+
+| Check | Result |
+| --- | --- |
+| uniform map vs juliet's uniform-disk eclipse (`eclipse_visible`) | 3.6e-10 ppm |
+| rotational flux (Fourier from 2 lmax + 1 points) vs direct starry | 2.6e-18 |
+| occultation vs brute-force sky integration (2400^2 grid, 13 times through ingress/egress, r = 6.3) | <= 0.015 ppm of 5000 ppm (grid-limited) |
+| starry integration order 20 vs 100 | 5.6e-5 ppm |
+| uniform map + light-travel delay vs fp eclipse with delay (eclipse-only datasets) | < 1e-12 |
+| gradients at the contact points | finite |
+
+Speed (M4 Pro): 8400-point WASP-43 b light curve, lmax 2: one gradient of the
+full log density 6.4 ms (occultation at ~2850 window points; 3.4 ms value /
+4.4 ms gradient without windows at lmax 2 and 8.9 / 15.5 ms at lmax 4 for the
+map alone).
+
+**Prior check (no data; inc 82.1 deg).** Hot-spot positions are uniform in
+longitude (16-84%: -121 to +124 deg) and isotropic in latitude (+-43 deg) for
+both priors and lmax 1-3. With the log-normal prior (mean 6000, sd 3000 ppm)
+1-4% of prior maps are negative somewhere between pixels; with log-uniform
+(1 ppm - 3e4 ppm) 90-100% are (pixel values spanning decades make the
+least-squares harmonic map overshoot), and the prior Fday median is 2300 ppm
+(5900 for the log-normal). So positivity "at the pixels" is weak with a
+log-uniform prior: hence `positive='grid'` and `map_negfrac`.
+
+Tests: `jstark/tests/test_emap.py` (26 tests, ~8 min): the checks above, frame,
+pixels, priors, front end and errors, windows, control model, grid positivity,
+disk images vs starry, dipole quantities, Planck inversion, and a short NUTS
+fit -> reload -> summary -> plots -> model comparison. `test_jaxfit.py`:
+`lognormal` is now a known prior (test updated).
+
+**WASP-43 b results (2026-12-13).** Runs in
+`jwst-ers/Data/MIRI/reduction/fits/emap/` (`run_emap.py <bell|ours> <lmax>
+<lognormal|loguniform> <map|uniform|mapgrid> [nwarmup nsamples]`, queue
+`run_all.sh`; post-processing `post_plots.py`, `chi2split.py`, `lnz_alt.py`;
+report `report/build_report.py`, artifact
+https://claude.ai/artifact/SgiSagux7ePxCBuR33oKdJ). Bell's Eureka! v1 LC and
+ours (rscdoff, 5.174-10.488 um), first 779 + 30 after gaps trimmed, linear
+[time, dy, ds], one exp ramp, light-travel delay, lmax 2, 16 log-normal
+pixels (6000 +- 3000 ppm), 4 x (1000 + 1000):
+
+| | Bell map | Bell control | ours map | ours control | published |
+| --- | --- | --- | --- | --- | --- |
+| hotspot lonmean (deg) | 5.9 +1.0/-0.8 | (5.6) | 5.2 +- 0.85 | (4.6) | 7.75 +- 0.36 (Hammond) |
+| hotspot lat (deg) | -2.5 +6.0/-10.6 | (+-35) | 0.5 +5.2/-7.6 | (+-35) | -10.7 +4.1/-4.7 |
+| pc offset (deg) | 7.7 +0.6/-0.5 | 7.7 | 6.9 +- 0.5 | 6.9 | 7.34 (Bell), CA ours 6.70 +- 0.39 |
+| Fday / Fnight (ppm) | 5737 / 1666 | 5759 / 1685 | 5682 / 1536 | | 5752 / 1636 (Bell); CA ours 5696 / 1518 |
+| time, steps/draw | 117 min, 60 | 43 min, 51 | 81 min, 34 | 33 min, 37 | |
+
+Map vs uniform-eclipse control: dlnL_max +23.2 (Bell) / +24.7 (ours), dBIC
+-46 / -49, dlnZ_IS +22.0 / +22.1 (t10 x1.2, 1e5 draws: +22.3 / +22.0). Per
+region (best draws): ingress/egress +12.6 / +14.0, **transit +10.4 / +8.8**,
+totality +1.4 / +2.0, rest -1.0 / -0.4. The map frees a/R*, b from the
+uniform-eclipse duration (b 0.656 -> 0.667, a 4.882 -> 4.860, depth +320 ppm,
+q2 0.05 -> 0.59), so ~40% of the preference is transit-eclipse geometry, not
+spatial information. IS lnZ: default proposal k 1.0-1.7 (29-D; 1.5x too wide),
+but lnZ stable to ~0.1 across 5 proposals; t10 x1.2 gives k 0.44-0.86.
+Hot spot 2-3 deg west of Hammond with 2.5x larger errors; not explained.
+
+**Grid positivity: hard rejection failed, now a soft wall.** The first
+`ours 2 loguniform mapgrid` run (rejection, ln L = -inf, for maps negative on
+the 3-degree grid) ended at ln L 44915 (vs 54379), every transition divergent,
+R-hat 5.7: with log-uniform pixels almost all starting points are negative, the
+L-BFGS search stopped at the wall and NUTS could not move along it. Now
+`-1/2 sum (v / 1 ppm)^2` over the negative grid values is added to ln L
+(`JaxModel._map_penalty`, once per map; `POSITIVITY_SCALE = 1e-6`); zero for
+positive maps. Failed run kept in `emap/failed/`.
+
+**Sensitivity runs (ours, 4 x (600 + 600)).** lmax 1 / 2 / 3: ln L_max
+54253.6 / 54379.2 / 54378.6, BIC -108317 / -108497 / -108378, ln Z_IS 54138 /
+54239 / 54216 -> lmax 2. Hot-spot lonmean 9.15 +- 0.35 / 5.2 +- 0.85 / 3.6 +- 8.5
+(a dipole puts the hot spot at the phase-curve peak; lmax 3 unconstrained);
+pc offset 9.2 / 6.9 / 7.3. lmax 3: 3.9 h, 142 steps/draw. **Log-uniform pixels
+(1 ppm - 3e4 ppm) on 16 pixels cannot be sampled**: without positivity ln L
+54262, 2400/2400 divergent, R-hat 4.8, pixels stuck at the 1 ppm floor; the
+L-BFGS start stayed near the geometric mean (all pixels ~170 ppm, ln L 42856;
+the softplus scale for log-uniform, a quarter of sqrt(lo hi) = 43 ppm, is badly
+scaled too). Each decade has equal prior weight, so the 7 prior-only directions
+spread over 4.5 decades. Log-uniform with npix = (lmax+1)^2 = 9 and `transform='log'`
+(`run_emap.py ... map9`): ln L_max 54377.9 (k 22, best BIC of all runs),
+hot spot 5.0 +- 0.8, offset 6.67, Fday 5662, Fnight 1483, but R-hat 1.18,
+ESS 16, 306 divergences, 499 steps/draw, 3.6 h, and median map minimum
+-2160 ppm (13% of the surface negative) -> log-normal is the workable prior.
+lmax 1 control: map preferred by dlnL +19.4 (ingress/egress +14.2). lmax 3
+control and Bell log-uniform runs dropped.
+
+**Plot bug found by the runs.** `plot_map` contours with `levels=6` produced
+empty paths that crash the Mollweide transform on draw (the end-to-end test
+never drew the figure): explicit levels inside the range, empty paths replaced
+(`mapplots._contours`); the test now saves the figures.
+
 ## 6. Open issues and next steps
 
 - [x] Phase 2: `SpectroscopicFit` (per bin, all datasets covering it,
@@ -2616,3 +2803,8 @@ double SHO with unrelated terms (two timescales). User decisions: amplitude
       eclipses).
 - [ ] GJ 3929: V1 depth vs systematics model (trim, ramp, PLD/PCA) if the
       per-visit depths matter.
+- [ ] Eclipse mapping (§5.21): log-uniform default needs a decision (90-100%
+      of prior maps negative; `positive='grid'` run); hot spot 2-3 deg west
+      of Hammond (unexplained); geometry-aware control (separate a, b for the
+      eclipse) to isolate the spatial signal; spectroscopic maps and
+      eigenmaps (Phase 4); sampling cost ~1-2 h per lmax-2 fit on the Mac.
