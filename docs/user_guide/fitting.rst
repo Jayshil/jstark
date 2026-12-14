@@ -817,14 +817,14 @@ size is measured.
 
 ::
 
-    from jstark.fitting import BroadbandFit, EclipseMap, lognormal_prior
+    from jstark.fitting import BroadbandFit, EclipseMap
 
     pri = {'P_p1': ('fixed', P), 't0_p1': ('normal', [t0, 0.01]),
            'a_p1': ('uniform', [3, 7]), 'b_p1': ('uniform', [0, 1]),
            'ecc_p1': ('fixed', 0.), 'omega_p1': ('fixed', 90.),
            'p_p1': ('uniform', [0.1, 0.2]),
            'q1_LRS': ('uniform', [0, 1]), 'q2_LRS': ('uniform', [0, 1]),
-           'pix_p1': lognormal_prior(6000e-6, 3000e-6)}    # one prior for every pixel
+           'pix_p1': ('lognormal', [6000e-6, 3000e-6])}   # every pixel: mean, sd
     fit = BroadbandFit({'LRS': lc}, priors=pri, linear=['time', 'dy', 'ds'], ramp=1,
                        planet_map=EclipseMap(lmax=2), out_folder='emap')
     fit.fit(sampler='blackjax-nuts', light_travel_delay=True, stellar_radius=0.665)
@@ -840,9 +840,12 @@ the ``(lmax + 1)^2`` harmonic coefficients (least squares through the pixel
 values). Map values are in units of the stellar flux: a map whose value is
 ``x`` everywhere gives a planet flux ``x``. Give one prior for all pixels as
 ``pix_p1`` (or ``pix0_p1`` ... separately, or ``pix_p1_<dataset>`` for a map per
-dataset); jstark adds none. ``lognormal`` (``ln x`` normal; JAX samplers only)
-is available, and ``lognormal_prior(mean, sd)`` gives it from the mean and
-standard deviation of the value. Positive priors keep the map positive at the
+dataset); jstark adds none. ``('lognormal', [mean, sd])`` (JAX samplers only)
+is a log-normal prior with that mean and standard deviation of the value itself,
+like the hyperparameters of the other priors (jstark converts them to the
+``mu, sigma`` of ``ln x``). A non-positive mean or sd is an error, which catches
+``mu, sigma`` given by mistake for values below 1 (``mu < 0``), such as map pixels. Fits saved before 14 December 2026
+stored ``mu, sigma``; they load with the same prior. Positive priors keep the map positive at the
 pixels, but the harmonic map between pixels can dip below zero, and does so
 for broad priors (90-100 % of log-uniform prior maps, 1-4 % of log-normal ones): ``EclipseMap(positive='grid')``
 also penalises maps negative anywhere on a 3-degree grid (``-1/2 sum (v / 1

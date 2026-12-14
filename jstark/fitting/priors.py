@@ -35,6 +35,7 @@ Prior formats accepted wherever priors are passed: juliet's dict
 ``{name: (distribution, hyperparameters)}``, or the path of a juliet prior
 file.
 """
+import math
 import re
 import warnings
 
@@ -78,6 +79,26 @@ DEFAULT_NUISANCE = {
     'sigma_w': ('loguniform', [0.1, 1e4]),
     'theta': ('uniform', [-1.0, 1.0]),
 }
+
+
+def lognormal_log_parameters(mean, sd):
+    """``(mu, sigma)`` of ``ln x`` for a log-normal ``x`` with this ``mean`` and standard
+    deviation ``sd`` (the hyperparameters of a ``('lognormal', [mean, sd])`` prior):
+    ``sigma^2 = ln(1 + sd^2 / mean^2)``, ``mu = ln(mean) - sigma^2 / 2``."""
+    mean, sd = float(mean), float(sd)
+    if not (mean > 0 and sd > 0):
+        raise ValueError(f'A log-normal prior needs a positive mean and standard deviation, got '
+                         f'[{mean}, {sd}] (the hyperparameters are the mean and sd of the value, '
+                         'not of its logarithm).')
+    s2 = math.log1p((sd / mean) ** 2)
+    return math.log(mean) - 0.5 * s2, math.sqrt(s2)
+
+
+def lognormal_mean_sd(mu, sigma):
+    """Inverse of :func:`lognormal_log_parameters`: ``(mean, sd)`` of ``x`` when ``ln x`` is
+    normal(``mu``, ``sigma``)."""
+    mean = math.exp(float(mu) + 0.5 * float(sigma) ** 2)
+    return mean, mean * math.sqrt(math.expm1(float(sigma) ** 2))
 
 
 def _one(v):

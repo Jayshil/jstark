@@ -15,8 +15,9 @@ juliet name         hyperparameters       distribution
 ``exponential``     ``a``                 gamma with shape ``a`` and scale 1
                                           (juliet uses ``scipy.stats.gamma``)
 ``modjeffreys``     ``turn, hi``          density 1 / (x + turn) on (0, hi)
-``lognormal``       ``mu, sigma``         log-normal: ``ln x`` normal(mu, sigma)
-                                          (JAX samplers only; not in juliet)
+``lognormal``       ``mean, sd``          log-normal with this mean and standard
+                                          deviation of ``x`` (``ln x`` normal; JAX
+                                          samplers only; not in juliet)
 ``fixed``           ``value``             not sampled
 ==================  ====================  ===================================
 
@@ -29,6 +30,8 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 from jax.scipy.special import gammaln, ndtr
+
+from ..priors import lognormal_log_parameters
 
 __all__ = ['PriorSet', 'KINDS']
 
@@ -83,6 +86,8 @@ class PriorSet:
             if h.size != KINDS[kind]:
                 raise ValueError(f'Prior {name}: {kind} needs {KINDS[kind]} hyperparameters, got {h.size}.')
             self._check(name, kind, h)
+            if kind == 'lognormal':            # given as mean, sd of x; stored as mu, sigma of ln x
+                h = np.asarray(lognormal_log_parameters(h[0], h[1]), float)
             self.free.append(name)
             self.kinds.append(kind)
             hyper.append(np.pad(h, (0, 4 - h.size)))
@@ -115,8 +120,11 @@ class PriorSet:
                 raise ValueError(f'Prior {name}: empty range {h.tolist()}.')
         if kind == 'loguniform' and not h[0] > 0:
             raise ValueError(f'Prior {name}: log-uniform needs a positive lower limit.')
-        if kind in ('normal', 'truncatednormal', 'lognormal') and not h[1] > 0:
+        if kind in ('normal', 'truncatednormal') and not h[1] > 0:
             raise ValueError(f'Prior {name}: sigma must be positive.')
+        if kind == 'lognormal' and not (h[0] > 0 and h[1] > 0):
+            raise ValueError(f'Prior {name}: a log-normal prior needs a positive mean and standard '
+                             f'deviation of the value, got {h.tolist()} (not mu, sigma of its log).')
         if kind in ('beta', 'modjeffreys') and not np.all(h[:2] > 0):
             raise ValueError(f'Prior {name}: hyperparameters must be positive.')
         if kind == 'exponential' and not h[0] > 0:

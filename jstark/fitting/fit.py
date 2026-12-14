@@ -23,8 +23,8 @@ import numpy as np
 
 from .lightcurve import as_lightcurves, check_bjd, check_name
 from .priors import (build_priors, check_groups, expand_group_options, expand_group_priors,
-                     gp_variables, model_report, normalise_priors, priors_to_text, stray_priors,
-                     JAX_ONLY_GP)
+                     gp_variables, lognormal_mean_sd, model_report, normalise_priors, priors_to_text,
+                     stray_priors, JAX_ONLY_GP)
 from .utils import b_to_inc, rho_to_ar, phase_curve_quantities
 from .maps import EclipseMap, EigenMap, eigen_basis, expand_map_priors, map_from_fit
 from ..extraction.metrics import p2p_sigma
@@ -379,7 +379,7 @@ class BroadbandFit:
         emission as a spherical-harmonic map, ``EclipseMap(lmax=2)`` for planet ``p1``
         or ``{'p1': EclipseMap(...)}``. Its free parameters are the map values at the
         map's pixels: give one prior for all of them, ``pix_p1`` (e.g.
-        ``lognormal_prior(6e-3, 3e-3)`` or ``('loguniform', [1e-6, 3e-2])``), or
+        ``('lognormal', [6e-3, 3e-3])``: mean and sd, or ``('loguniform', [1e-6, 3e-2])``), or
         ``pix0_p1`` ... (with a dataset suffix for per-dataset maps). Datasets the
         pixel priors apply to get the model ``star (with transit if limb-darkening
         priors name them) + planet map`` instead of ``fp`` / phase-curve priors, which
@@ -1042,7 +1042,7 @@ class BroadbandFit:
 
     def _write_json(self, sampler, fit_kwargs, extra=None):
         os.makedirs(self.out_folder, exist_ok=True)
-        rec = dict(fingerprint=self.fingerprint(), sampler=sampler,
+        rec = dict(fingerprint=self.fingerprint(), sampler=sampler, lognormal_priors='mean_sd',
                    fit_kwargs={k: repr(v) for k, v in fit_kwargs.items()},
                    ld_laws=self._ld_string(), added_priors=self.added, ramp=self.ramp,
                    model_options={k: fit_kwargs[k] for k in _MODEL_OPTIONS
@@ -1420,6 +1420,11 @@ class BroadbandFit:
         folder = self.out_folder
         with open(os.path.join(folder, 'jstark_jax_priors.json')) as f:
             self.priors = json.load(f)
+        if rec.get('lognormal_priors') != 'mean_sd':
+            # fits from before 2026-12-14 stored log-normal priors as (mu, sigma) of ln x
+            for p in self.priors.values():
+                if str(p['distribution']).lower() == 'lognormal':
+                    p['hyperparameters'] = list(lognormal_mean_sd(*p['hyperparameters']))
         self.names = list(rec['datasets'])
         self.ld_laws = rec.get('ld_laws', 'quadratic')
         self.supersample = {k: tuple(v) for k, v in rec.get('supersample', {}).items()}

@@ -24,7 +24,7 @@ flux ``x``.
 Usage::
 
     emap = EclipseMap(lmax=2)                                # 16 pixels
-    priors['pix_p1'] = lognormal_prior(6000e-6, 3000e-6)     # every pixel; or
+    priors['pix_p1'] = ('lognormal', [6000e-6, 3000e-6])  # every pixel: mean, sd; or
     priors['pix_p1'] = ('loguniform', [1e-6, 3e-2])
     fit = BroadbandFit(lcs, priors=priors, planet_map=emap, ...)
     fit.fit(sampler='blackjax-nuts')
@@ -113,10 +113,11 @@ def _monomial_matrix(mon, lat, lon):
 
 
 def lognormal_prior(mean, sd):
-    """Log-normal prior with the given mean and standard deviation (of the value, not of
-    its logarithm): ``('lognormal', [mu, sigma])`` of ``ln x``."""
-    s2 = math.log(1. + (sd / mean) ** 2)
-    return ('lognormal', [math.log(mean) - 0.5 * s2, math.sqrt(s2)])
+    """``('lognormal', [mean, sd])``: a log-normal prior with this mean and standard deviation
+    of the value. Kept for older scripts; the tuple itself is the same prior."""
+    from .priors import lognormal_log_parameters
+    lognormal_log_parameters(mean, sd)          # checks
+    return ('lognormal', [float(mean), float(sd)])
 
 
 class EclipseMap:
@@ -238,7 +239,8 @@ class EclipseMap:
             if self.scale is not None:
                 sc = self.scale
             elif kind == 'lognormal':
-                sc = 0.25 * np.exp(h[0])
+                from .priors import lognormal_log_parameters
+                sc = 0.25 * np.exp(lognormal_log_parameters(h[0], h[1])[0])      # median / 4
             elif kind == 'loguniform':
                 sc = 0.25 * np.sqrt(h[0] * h[1])
             else:

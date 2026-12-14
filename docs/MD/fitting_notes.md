@@ -2528,7 +2528,17 @@ longitudinal).
   longitude with cos(lat) weights, disk-integrated phase-curve quantities as
   `phase_curve_quantities`, `map_min`, `map_negfrac`, brightness-temperature
   maps), `brightness_temperature` (vectorised Planck inversion).
-- `jaxfit/priors.py`: `lognormal` distribution (JAX only).
+- `jaxfit/priors.py`: `lognormal` distribution (JAX only). **Changed 2026-12-14 (user
+  request):** hyperparameters are now the mean and sd of the value, `('lognormal',
+  [6e-3, 3e-3])`, like every other prior; `PriorSet` converts them to (mu, sigma) of
+  ln x (`priors.lognormal_log_parameters`, inverse `lognormal_mean_sd`). Before, they
+  were (mu, sigma), so the user's natural `('lognormal', [6e-3, 3e-3])` was silently
+  ln x ~ N(0.006, 0.003), i.e. pixels ~1. A non-positive mean or sd is now an error
+  (catches mu, sigma for values < 1). `lognormal_prior(mean, sd)` kept, now returns
+  the tuple itself. New fit records carry `lognormal_priors: 'mean_sd'`; on load,
+  records without it get their stored (mu, sigma) converted (checked on
+  bell_l2_lognormal_map: same internal prior, same hot spot). Rerunning an old folder
+  with `overwrite=False` now errors (the priors text in the fingerprint changed).
 - `jaxfit/model.py`: `maps=` option; a dataset gets the map of planet `pN` when
   pixel priors `pix<k>_pN[...]` apply to it (error with fp / C1 / phaseoffset
   priors on the same dataset); `lc = transit + F_map` (or `1 + F_map` without
