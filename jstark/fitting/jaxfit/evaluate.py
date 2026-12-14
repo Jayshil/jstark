@@ -58,7 +58,7 @@ class JaxEvaluator:
 
     def median_params(self, values=None):
         """Parameter dict at the posterior medians (``values``: {name: value} replacing some)."""
-        x = np.nanmedian(self.results.samples.reshape(-1, self.results.samples.shape[-1]), axis=0)
+        x = np.nanmedian(self.results.flat()[0], axis=0)
         pv = {k: jnp.asarray(v) for k, v in self.model.params(jnp.asarray(x)).items()}
         for k, v in (values or {}).items():
             if k not in pv:
@@ -72,7 +72,7 @@ class JaxEvaluator:
 
     def draws(self, nsamples=1000):
         """``(n, ndim)`` posterior draws (all of them if ``nsamples`` is None or larger)."""
-        x = self.results.samples.reshape(-1, self.results.samples.shape[-1])
+        x = self.results.flat()[0]
         if nsamples is None or nsamples >= len(x):
             return x
         idx = np.random.default_rng(self.seed).choice(len(x), int(nsamples), replace=False)

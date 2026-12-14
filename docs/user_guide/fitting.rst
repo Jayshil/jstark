@@ -860,6 +860,71 @@ logarithmic below (``s``: a quarter of the prior median, or
 0). This changes the coordinates the sampler moves in, not the prior.
 ``EclipseMap(transform='log')`` gives the plain log transform.
 
+**Eigenmaps.** ``EigenMap(lmax, ncomp=N)`` fits the map in a basis ranked by
+the data instead of pixels (Rauscher et al. 2018; ThERESA). jstark computes the
+light curve of every harmonic with ``l >= 1`` at a reference orbit, removes
+each one's mean (the baseline flux is fitted), and decomposes them by SVD: the
+*eigenmaps* are the combinations of harmonics whose light curves are
+orthogonal over the data, strongest first. The free parameters are the
+uniform-map flux ``fmap_p1`` and the weights ``eig1_p1 ... eigN_p1`` of the
+``N`` strongest eigenmaps; each eigenmap is scaled so that its light curve has an
+rms of 1, so a weight is the rms (in units of the stellar flux) of its
+component's light curve. Give ``fmap_p1`` and one prior for all weights,
+``eig_p1`` (or ``eig1_p1`` ...); jstark adds none. A weight is the rms of a
+light-curve component, so it is at most about the phase-curve amplitude: e.g.
+``fmap_p1`` uniform on (0, ~2 x the dayside flux) and ``eig_p1`` ``normal(0, a few
+x the amplitude)``. Much wider weight priors make almost every prior map negative,
+which costs nothing for the posterior but makes the ``ln Z`` correction below
+expensive and uncertain (WASP-43 b: with ``normal(0, 0.01)`` 1 in 10^6 prior maps
+is positive, with ``normal(0, 0.001)`` 4 %)::
+
+    from jstark.fitting import EigenMap
+    pri['fmap_p1'] = ('uniform', [0., 0.02])
+    pri['eig_p1'] = ('normal', [0., 0.002])
+    fit = BroadbandFit({'LRS': lc}, priors=pri, ..., planet_map=EigenMap(lmax=2, ncomp=6))
+    tab = fit.select_eigenmap(lmax=(1, 2, 3, 4), light_travel_delay=True, stellar_radius=0.665)
+    fit.fit(sampler='blackjax-nuts', light_travel_delay=True, stellar_radius=0.665)
+
+The reference orbit is, by default, the posterior maximum of the same fit with
+the uniform-eclipse control map and every harmonic free (found when the fit
+starts, a few minutes), or ``EigenMap(reference={'b_p1': ..., ...})``. The
+eigenmaps are fixed combinations of harmonics, so the model stays the exact
+map with its occultation and the orbit can still be fitted (ThERESA fixes it);
+away from the reference orbit the basis is only less optimal. The basis is
+stored with the fit and reused when the same fit is run again.
+``EigenMap(points='eclipse')`` builds the basis from the eclipse windows only.
+Eigenmaps have no pixels to keep the map positive. By default
+(``positive='reject'``) NUTS samples without a constraint and jstark then drops
+every draw whose map is negative anywhere on a 2-degree grid. The kept draws are
+exactly the posterior with a hard positivity prior; the chains and their
+convergence diagnostics stay whole, the fit reports the fraction kept, and warns
+when few are (run longer chains: ``nsamples``).
+:meth:`~jstark.fitting.BroadbandFit.model_comparison` takes the maximum
+likelihood over positive maps and corrects ``ln Z`` for the prior: ``lnZ`` is the
+evidence with the prior restricted to positive maps (``is_lnZ_restricted`` before
+dividing by ``is_prior_positive``, the positive fraction of the prior, drawn until
+200 positive prior maps are found). ``positive='grid'`` (the soft wall above) is
+an option, but with eigenmaps about half of the NUTS transitions diverge at it;
+``positive='none'`` switches positivity off. With ``blackjax-nss``, the fit's
+``lnZ`` is corrected the same way, ``lnZ + ln(fraction of posterior draws kept) -
+ln(prior fraction positive)`` (uncorrected values in ``results.start['positive']``);
+putting positivity inside nested sampling instead would fail, because its first
+live points come from the prior, where positive maps can be very rare.
+``EclipseMap(positive='reject')`` works the same way for pixel maps.
+:meth:`~jstark.fitting.BroadbandFit.select_eigenmap` chooses ``lmax`` and ``N``
+as ThERESA does, by BIC from the posterior maximum of every combination (no
+sampling), with the orbit and systematics fitted alongside; there it uses the
+soft wall for ``'reject'`` maps (an optimiser follows it well). On WASP-43 b the
+optimiser's ``ln L`` was 5-8 below NUTS's, so check the chosen and the next
+models with full fits.
+
+Pixels or eigenmaps? Eigenmaps have fewer parameters, all constrained by the
+data, so no direction of the posterior is set by the prior alone, and
+``lmax`` and ``N`` follow from BIC. But keeping only ``N`` components restricts the
+maps that can be fitted: the hot-spot uncertainties are narrower *by
+assumption*, not because the data say more. Compare both when a map feature
+matters.
+
 **No** ``fp``, ``C1``/``D1`` or ``t_secondary`` priors for a dataset with a map
 (an error says so): the map is the eclipse and the phase curve, and the eclipse
 time follows from ``t0`` and the orbit (``light_travel_delay=True,

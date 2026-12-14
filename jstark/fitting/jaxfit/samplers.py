@@ -97,7 +97,7 @@ def check_run(sampler, options):
 # ----------------------------------------------------------------------
 # Starting points
 # ----------------------------------------------------------------------
-def find_start(logdens, prior_set, rng, nstart=8, maxiter=3000, vg=None, hess=None):
+def find_start(logdens, prior_set, rng, nstart=8, maxiter=3000, vg=None, hess=None, extra=None):
     """Maximum of ``logdens`` (unconstrained ``z``) from several L-BFGS starts.
 
     Returns ``(z, cov, info)``: the best point, the covariance of the
@@ -105,6 +105,7 @@ def find_start(logdens, prior_set, rng, nstart=8, maxiter=3000, vg=None, hess=No
     and a dict with the log density of every start before and after.
     ``vg``, ``hess``: compiled value-and-gradient and Hessian of
     ``-logdens`` (batched fits share them; default: compiled here).
+    ``extra``: more starting points (unconstrained ``z``), tried first.
     """
     from scipy.optimize import minimize
 
@@ -118,7 +119,9 @@ def find_start(logdens, prior_set, rng, nstart=8, maxiter=3000, vg=None, hess=No
             return 1e300, np.zeros_like(z)
         return v, g
 
-    starts = [prior_set.unconstrain(prior_set.centre())]
+    starts = [np.asarray(z, float) for z in (extra or [])]
+    nstart = nstart + len(starts)
+    starts.append(prior_set.unconstrain(prior_set.centre()))
     draws = prior_set.sample(rng, 20 * nstart)
     for x in draws:
         if len(starts) >= nstart:

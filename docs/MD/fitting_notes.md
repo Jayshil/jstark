@@ -2667,10 +2667,171 @@ ESS 16, 306 divergences, 499 steps/draw, 3.6 h, and median map minimum
 lmax 1 control: map preferred by dlnL +19.4 (ingress/egress +14.2). lmax 3
 control and Bell log-uniform runs dropped.
 
+**Hot-spot gap with Hammond (investigated 2026-12-13).** Bell LC, lmax 2,
+log-normal pixels throughout (`emap/hotspot_defs.py`, `run_emap.py ... mapstarry
+/ mapinc90`, `run_gap.sh`):
+- *Definition* (no refit): per draw cos-lat / flat / equator average, 2D maximum,
+  temperature map; single maps from median coefficients (Hammond's), median
+  pixels, mean coefficients, per-point median: all 5.5-6.25 deg (ours 4.75-5.45).
+- *Eclipse direction*: an east spot leaves 49% of the planet flux at mid-ingress
+  and 35% at mid-egress, a west spot the reverse (leading limb = west): correct.
+- *Exposure-start trims*: gaps at phases 0.74 and 0.19, far from the eclipses.
+- *Pixel grid*: starry's `get_pixel_transforms` grid (oversample 3 = Hammond's
+  16 pixels: 2 x 6 at +-24.6 lat, lon +-27/82/136, (0,0), (0,180), poles;
+  east-west and north-south symmetric; our Fibonacci grid is not): lonmean 6.05
+  +0.9/-0.85, lat 0.75 +4.1/-4.45, ln L 54203.2, ln Z 54067.8 (Fibonacci 54202.1,
+  54066.7). Grid irrelevant.
+- *Map inclination 90 deg* (starry's Map default) with the orbit free (i 82.1):
+  lonmean 6.15 +0.85/-0.74, **lat -16.6 +7.5/-10.9**, ln L 54202.0, ln Z 54066.3
+  (1.9 h). The data cannot tell map inclination 82 from 90, but the latitude
+  follows it -> an untilted map reproduces Hammond's -10.7 deg (their map
+  inclination is not stated); the longitude does not move. Literature: Challener
+  et al. 2024 (ApJL 969, L32; NIRSpec G395H, independent data, ThERESA eigenmaps
+  lmax 3 N 6, orbit fixed from the transit, map tilted with the orbit) find lat
+  -13.4 +3.2/-1.7 (~4 sigma), lon 6.9 +- 0.5; Hammond et al. 2024b (MNRAS 532,
+  4350; cross-validation, same MIRI LC, lmax 4 + entropy) find lat -3 +- 13, lon
+  15 +27/-38. So the MIRI latitude is open, not clearly an artefact.
+- Not tested (identical in Hammond): prior ("mean magnitude 6000 ppm, sd 3000
+  ppm, transformed to log-space" = our log-sigma 0.47-0.5), error scale vs our
+  jitter, 8 clipped points. No public code; the paper does not say how the
+  +-0.36 was computed. Their own methods spread: lmax 3 0.5 +14.8/-8.0, eigenmap
+  7.5 +- 0.5, Fourier phase-curve offset 7.3 +- 0.4.
+Conclusion: the longitude gap (~2 sigma, ours 6.0 +- 0.9) is robust to every
+choice we can reproduce; our +-0.9 is the same in all runs, so Hammond's +-0.36
+(= their phase-curve offset error) is likely a narrower uncertainty estimate or
+an unreported setup difference.
+
 **Plot bug found by the runs.** `plot_map` contours with `levels=6` produced
 empty paths that crash the Mollweide transform on draw (the end-to-end test
 never drew the figure): explicit levels inside the range, empty paths replaced
 (`mapplots._contours`); the test now saves the figures.
+
+### 5.22 Eigenmaps (2026-12-13/14)
+
+**Decisions (user, 2026-12-13).** Eigenmaps as an option next to pixel sampling;
+automatic reference orbit (override `reference=`); components from all fitted
+points (option `points='eclipse'`); weight priors user-supplied, no jstark
+default; soft grid positivity on by default; selection over lmax 1-4 by BIC
+(optimiser only); white light only (spectroscopic maps later).
+
+**Design.** An eigenmap fit is a change of basis of the harmonic coefficients:
+`y = M @ [fmap, w1 .. wN]`, `M[0, 0] = 1` (Y00 = uniform-map flux), `M[1:, 1:]` the
+first N eigenvectors. The JAX model only needed the pixel matrix generalised
+(`pp['map']['M']`, `em.param_names`, `em.first_param` for dataset detection), so
+occultation, light-travel delay, free orbit, soft wall, MapPosterior, plots and
+model comparison are shared. `maps.EclipseMap` got a generic interface (`kind`,
+`group`, `first_param`, `nparam`, `param_names`, `group_names`, `matrix`,
+`spec(fingerprint=)`; `from_spec` dispatches on `kind`); `EigenMap(EclipseMap)`
+overrides it (parameters `fmap_<pl>`, `eig<k>_<pl>`; group prior `eig_<pl>`;
+`expand_map_priors` replaces `expand_pixel_priors`, kept as an alias).
+
+**Basis** (`maps.eigen_basis`). Light curves of the (lmax+1)^2 - 1 harmonics with
+l >= 1 at the reference orbit (`planet_flux` with the occultation windows, at the
+light-travel-delayed data times), each mean removed (baseline is fitted), SVD;
+components with singular value > 1e-8 of the largest kept; each eigenvector
+scaled so its light curve has rms 1 (a weight = that component's light-curve
+rms in stellar-flux units); sign: largest coefficient positive. ThERESA fixes the
+orbit; here the eigenvectors are fixed combinations of harmonics and the orbit
+stays free (only the basis's optimality depends on the reference).
+
+**Reference orbit** (`BroadbandFit.eigen_reference`). `EigenMap(reference=)` (missing
+parameters from prior centres) or, by default, `find_start` (8 L-BFGS starts) on the
+same fit with the map replaced by the uniform-eclipse control with every harmonic
+free (identity basis; weights `normal(0, 0.01)`). `_setup_eigenmaps` runs in
+`_jax_prepare` before the model is built, and reuses the basis stored in
+`jstark_fit.json` when the fingerprint matches (the fingerprint excludes the basis,
+`spec(fingerprint=True)`), so reruns and `load` use the same basis.
+
+**Selection** (`BroadbandFit.select_eigenmap`). For each lmax, the basis at the
+reference orbit; for each N, the posterior maximum (`find_start`, `nstart` starts),
+`ln L` there (soft-wall penalty included, 0 for positive maps), BIC = k ln n - 2 ln L;
+table sorted by BIC.
+
+**Tests** (`test_emap.py`, 32 tests): eigencurves orthogonal with unit rms and signed;
+settings, prior expansion, errors, spec round trip with the basis; with all
+components the eigenmap model equals the harmonic model to 1e-12; end to end (automatic
+reference, NUTS, hot spot of an injected dipole, reload with the stored basis, rerun
+reuses it, selection prefers lmax 1 for a dipole).
+
+**WASP-43 b, Bell LC (2026-12-14 overnight; `emap/run_eigen.py`, `run_eigen*.sh`).**
+- Selection, lmax 1-3 (`eigen_select_bell/selection.ecsv`, 31 min, ~1 min per model):
+  the first version ran each N from random starts and hit the wall (lmax 1, N 3:
+  ln L 30524 < N 2); now warm starts (reference fit for N 1, best of N-1 with the new
+  weight 0 for N), so ln L is nested. Best BIC: L2N4 (ln L 54195.1), L3N4 within 0.3;
+  N >= 5 adds < 1 in ln L. All 8 l=2 components: ln L 54196.1 at the posterior
+  maximum (pixel fit's refined ln L_max 54202.1).
+- Basis at the reference orbit: signal fractions 0.444, 0.404, 0.079, 0.066,
+  0.0046, 0.0018, ... (two phase-curve components, two eclipse-shape ones).
+- **Positivity wall breaks NUTS for eigenmaps.** L2N6 with `positive='grid'` (1 ppm
+  scale): 1994 of 4000 transitions divergent, R-hat 1.02 (58 min), though the map
+  minimum is 787 +257/-449 ppm (only the tail reaches the wall; the wall's curvature
+  is ~1e5 x the posterior's). With `positive='none'`: 4 divergences, R-hat 1.0025,
+  ESS 922, 36 min; same hot spot. Decided 2026-12-14: default 'reject' (below)
+- Results (latitude-averaged hot spot, deg east): pixels 5.9 +1.0/-0.8; L2N6 free
+  5.55 +0.65/-0.60 (lat -1.2 +3.0/-8.9, pc offset 7.44, map min 440 +549/-1659 ppm,
+  ln L_max 54204.0, BIC -108227.4, ln Z 54063.1 with Pareto k 0.29); L2N6 orbit fixed
+  at the pixel fit's medians (as ThERESA) 5.55 +0.70/-0.60 (4 min instead of 36;
+  ln L_max 54203.9 with k 16); L2N4 5.55 +0.75/-0.60 with **latitude +10.85 +- 0.15**
+  (4 components cannot move the latitude: fixed by the basis, as Challener et al.
+  warn), ln Z 54071.2 (best). Hammond's eigenmap 7.5 +- 0.5 is not reproduced: the
+  ~2 deg longitude gap does not come from the basis or from fitting the orbit.
+- L3N6 free, no wall: 4.4 +0.75/-0.60 (1 deg further west, as the l=3 pixel fits),
+  lat -2.5 +3.6/-7.2, pc offset 7.45, map min 571 +317/-833 ppm, ln L_max 54203.85,
+  BIC -108227.06, ln Z 54063.0 (k 0.32), R-hat 1.0097, 3 divergences, 55 min. lmax 3
+  adds nothing over lmax 2.
+- Selection, lmax 4 (`eigen_select_bell_l4/selection.ecsv`, 46 min, 24 models): L4N4
+  BIC -108227.08 (0.56 behind L2N4); ln L +9 over N 5-8, then flat; all 24 components
+  ln L 54208.0. Best per lmax: L2N4 = L3N4 = L4N4 within 0.6, l1 +263, N 2 +173.
+- **Optimiser falls short of NUTS** by 5-8 in ln L (L2N4 54195.1 vs 54199.75; L2N6
+  54195.8 vs 54204.0), about one or two parameters' worth of BIC (4.5 per parameter at
+  n 8369). Ranking unchanged with the NUTS maxima (L2N4 BIC -108236.9 vs L2N6
+  -108227.4, L3N6 -108227.1) and by ln Z. More starts or a refinement pass in
+  `select_eigenmap` would make the scan safer (not done). The scan ran with the wall on.
+- IS ln Z is reliable for eigenmaps (Pareto k 0.16-0.36; pixel fits 1.4-1.7).
+- Speed: L2N6 36 min (orbit free), 4 min (fixed), against 117 min for the 16-pixel fit.
+- Report: section "Eigenmaps" of artifact d0000332-... (v7, 2026-12-14), figures
+  `report/eigen_fig.py`.
+
+**`positive='reject'` (decided with the user 2026-12-14; now the EigenMap default,
+an option for EclipseMap).** NUTS samples without a constraint; draws whose map is
+negative anywhere on the 2-degree grid are dropped afterwards. That is exactly the
+posterior with a hard positivity prior (truncating the posterior = truncating the
+prior). Longer chains compensate for dropped draws.
+- `JaxResults.keep` (nchains, ndraws) mask, saved in the npz; `posteriors`, `flat()`,
+  the evaluator (`draws`, `median_params`), `max_loglike` use kept draws only;
+  `samples` and R-hat/ESS keep the full chains (sampler convergence). `report` adds
+  "k of n draws kept" and warns below 400 or 10 %. Set by `_apply_positivity` in
+  `_jax_finish` (and on load of an older run).
+- NSS (added 2026-12-14 at the user's request): `_apply_positivity` also corrects the
+  NSS lnZ: lnZ + ln(kept fraction of the resampled draws) - ln(prior positive
+  fraction); binomial errors of both added; uncorrected values in
+  `results.start['positive']` (also the guard against correcting twice on reload).
+  Positivity inside NSS would fail: its first live points come from the prior,
+  where positive maps can be ~1e-6. Test (synthetic dipole with its darkest point
+  near 0): NSS 6981.72 +- 0.35 (kept 0.667) vs NUTS+IS 6982.23 +- 0.02 (kept 0.682),
+  prior positive 0.027 in both: 1.5 sigma. The kept fraction uses the resampled
+  draws (~ESS); the dead-point weights would be more precise (not stored).
+- Positivity test `_map_positive`: coarse subset of the grid (every 5th lat/lon,
+  648 points) first, full 16200-point grid for the survivors.
+- `model_comparison`: ln L_max over positive maps (L-BFGS refinement with the soft
+  wall as penalty, accepted only if positive); IS weights of negative proposals set
+  to 0 -> `is_lnZ_restricted` = ln of int L pi 1[pos]; `lnZ_is` = restricted -
+  ln(prior positive fraction), drawn in chunks of 1e5 until 200 hits or 1e7 draws
+  (binomial error added to lnZerr). `select_eigenmap` keeps the wall for 'reject'
+  (the optimiser follows it well).
+- Check on WASP-43 b L2N6 (fitted with 'none'): restricted ln Z 54062.61 vs the wall
+  run's 54062.68 (the wall's prior is not renormalised either), hot spot 5.6, lat
+  -3.2 +4.2/-11.0 (wall run -2.7). 64 % of draws kept (L3N6 79 %, L2N4 100 %).
+- **Wide weight priors make the correction expensive.** Prior positive fraction with
+  fmap U(0, 0.02): eig N(0, 0.01) ~1e-6 (11 hits in 1e7; correction +13.7 +- 0.3),
+  N(0, 3e-3) 6e-4, N(0, 1e-3) 3.8e-2, N(0, 3e-4) 0.38. Posterior weights: eig1 1.3e-3,
+  eig2 6.5e-4, rest < 1e-4. The user guide now suggests normal(0, a few x amplitude).
+- Corrected ln Z (Bell LC, eig N(0, 0.01)): L2N6 free 54076.3 +- 0.3, L2N6 fixed
+  54099.1, L2N4 54077.8 +- 0.07, L3N6 54076.5 +- 0.3 (restricted: 54062.6, 54084.9,
+  54071.2, 54062.8). L2N4 over L2N6: Delta ln Z 8 -> 1.5 after the correction.
+- A first prior estimate (1 hit in 1e5) gave 1e-5: hence the adaptive draws. A
+  one-shot NumPy check of 4e5 draws x 16200 grid points (~50 GB) had to be stopped:
+  always chunk.
 
 ## 6. Open issues and next steps
 
@@ -2803,8 +2964,17 @@ never drew the figure): explicit levels inside the range, empty paths replaced
       eclipses).
 - [ ] GJ 3929: V1 depth vs systematics model (trim, ramp, PLD/PCA) if the
       per-visit depths matter.
-- [ ] Eclipse mapping (§5.21): log-uniform default needs a decision (90-100%
-      of prior maps negative; `positive='grid'` run); hot spot 2-3 deg west
-      of Hammond (unexplained); geometry-aware control (separate a, b for the
-      eclipse) to isolate the spatial signal; spectroscopic maps and
-      eigenmaps (Phase 4); sampling cost ~1-2 h per lmax-2 fit on the Mac.
+- [ ] Eclipse mapping (§5.21, §5.22): pixel priors stay user-supplied
+      (decided 2026-12-13); hot spot 2 deg west of Hammond robust to
+      definition, grid, map inclination and to pixels vs eigenmaps, orbit
+      free vs fixed (their latitude reproduced by map inc 90, but NIRSpec
+      also finds -13 deg); remaining gap needs their code; geometry-aware
+      control (separate a, b for the eclipse) to isolate the spatial signal;
+      spectroscopic maps (Phase 4); pixel sampling ~1-2 h per lmax-2 fit on
+      the Mac (eigenmaps 4-36 min).
+- [ ] Eigenmaps (§5.22): positivity decided 2026-12-14: `positive='reject'`
+      default (drop negative draws, ln Z corrected); prior positive fraction
+      needs many draws for wide weight priors (importance sampling of the
+      prior fraction would help); `select_eigenmap`
+      optimiser 5-8 below NUTS in ln L (more starts / refinement); latitude
+      from N = 4 is basis-pinned (quote N >= 6).

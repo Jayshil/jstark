@@ -30,6 +30,25 @@ Usage::
     fit.fit(sampler='blackjax-nuts')
     fit.planet_map()          # MapPosterior: maps, hot spot, phase-curve quantities
 
+**Eigenmaps** (:class:`EigenMap`; Rauscher et al. 2018, ThERESA): the free parameters
+are the uniform-map flux ``fmap`` and the weights ``eig1 ... eigN`` of the ``N``
+strongest eigenmaps: combinations of the ``l >= 1`` harmonics whose light curves are
+orthogonal over the data at a reference orbit (principal components of the harmonics'
+light curves), ranked by how strongly they show up. Fewer, data-ranked parameters and
+no prior-only directions; ``lmax`` and ``N`` are chosen by BIC
+(:meth:`BroadbandFit.select_eigenmap`). Truncating the basis restricts the maps, which
+narrows hot-spot uncertainties by assumption, not by information. Eigenmap sums can be
+negative; by default (``positive='reject'``) the fit samples without a constraint and
+then keeps only the draws whose map is positive everywhere, i.e. the posterior with a
+hard positivity prior (``ln Z`` corrected accordingly).
+
+Usage::
+
+    emap = EigenMap(lmax=2, ncomp=6)
+    priors['fmap_p1'] = ('uniform', [0., 2e-2])     # uniform-map flux
+    priors['eig_p1'] = ('normal', [0., 1e-3])       # every weight (light-curve rms)
+    fit = BroadbandFit(lcs, priors=priors, planet_map=emap, ...)
+
 Coordinates and conventions: :mod:`jstark.fitting.jaxfit.emap`.
 """
 import math
@@ -37,8 +56,9 @@ import re
 
 import numpy as np
 
-__all__ = ['EclipseMap', 'lognormal_prior', 'default_npix', 'fibonacci_grid', 'expand_pixel_priors',
-           'MapPosterior', 'map_from_fit', 'brightness_temperature']
+__all__ = ['EclipseMap', 'EigenMap', 'lognormal_prior', 'default_npix', 'fibonacci_grid',
+           'expand_pixel_priors', 'expand_map_priors', 'eigen_basis', 'MapPosterior', 'map_from_fit',
+           'brightness_temperature']
 
 
 def default_npix(lmax):
@@ -131,6 +151,12 @@ class EclipseMap:
         likelihood by ``-1/2 sum (v / 1 ppm)^2`` over the negative values ``v``: a steep but
         smooth wall (a hard rejection stopped the optimiser and NUTS when most starting
         points were negative, as with log-uniform pixels). Zero for positive maps.
+        ``'reject'``: sample without a constraint, then drop the posterior draws whose map
+        is negative anywhere on a 2-degree grid. This is exactly the posterior with a
+        hard positivity prior; ``model_comparison`` corrects ``ln Z`` for the fraction of
+        prior maps that are positive, and the fit reports the fraction of draws kept
+        (run longer chains if it is small). JAX samplers (NUTS, NSS: its ``lnZ`` is
+        corrected the same way).
     transform : str
         How the samplers move the (positive) pixels. ``'softplus'`` (default):
         ``x = lo + scale * softplus(z)``, linear above ``scale`` and logarithmic below.
@@ -161,8 +187,8 @@ class EclipseMap:
             raise ValueError(f'npix={self.npix} is less than the {self.ncoef} coefficients of lmax={self.lmax}.')
         self.margin, self.order = float(margin), int(order)
         self.uniform_eclipse = bool(uniform_eclipse)
-        if positive not in ('pixels', 'grid'):
-            raise ValueError("positive: 'pixels' or 'grid'.")
+        if positive not in ('pixels', 'grid', 'reject'):
+            raise ValueError("positive: 'pixels', 'grid' or 'reject'.")
         self.positive = positive
         if transform not in ('softplus', 'log'):
             raise ValueError("transform: 'softplus' or 'log'.")
@@ -171,6 +197,32 @@ class EclipseMap:
         if self.scale is not None and not self.scale > 0:
             raise ValueError('scale must be positive.')
         self._y2p = None
+
+    # generic interface of planet maps (EigenMap overrides): parameters and the matrix
+    # that turns them into harmonic coefficients, y = matrix @ parameters
+    kind = 'pixels'
+    group = 'pix'          # prior 'pix_<planet>' expands to every pixel
+
+    @property
+    def first_param(self):
+        """Prefix of the parameter whose prior marks the datasets with this map."""
+        return 'pix0'
+
+    @property
+    def nparam(self):
+        return self.npix
+
+    def param_names(self, planet='p1', suffix=''):
+        return self.pixel_names(planet, suffix)
+
+    def group_names(self, planet='p1', suffix=''):
+        """Names that a ``<group>_<planet>`` prior expands to."""
+        return self.pixel_names(planet, suffix)
+
+    @property
+    def matrix(self):
+        """``(ncoef, nparam)``: harmonic coefficients from the parameters."""
+        return self.P2Y
 
     def softplus_scales(self, priors, planet='p1'):
         """``{pixel name: softplus scale}`` for the PriorSet (empty with ``transform='log'``)."""
@@ -199,7 +251,7 @@ class EclipseMap:
     def ncoef(self):
         return (self.lmax + 1) ** 2
 
-    def spec(self):
+    def spec(self, fingerprint=False):
         """JSON-able settings (``from_spec`` rebuilds the object)."""
         return dict(lmax=self.lmax, npix=self.npix, lat=self.lat.tolist(), lon=self.lon.tolist(),
                     margin=self.margin, order=self.order, uniform_eclipse=self.uniform_eclipse,
@@ -207,16 +259,19 @@ class EclipseMap:
 
     @classmethod
     def from_spec(cls, d):
-        if isinstance(d, cls):
+        """A map from :meth:`spec` (an :class:`EclipseMap` or :class:`EigenMap`)."""
+        if isinstance(d, EclipseMap):
             return d
-        return cls(lmax=d['lmax'], grid=(d['lat'], d['lon']), margin=d.get('margin', 30.),
+        if d.get('kind') == 'eigen':
+            return EigenMap._from_spec(d)
+        return EclipseMap(lmax=d['lmax'], grid=(d['lat'], d['lon']), margin=d.get('margin', 30.),
                    order=d.get('order', 20), uniform_eclipse=d.get('uniform_eclipse', False),
                    positive=d.get('positive', 'pixels'), transform=d.get('transform', 'log'),
                    scale=d.get('scale'))
 
     def __repr__(self):
         u = ', uniform_eclipse=True' if self.uniform_eclipse else ''
-        u += ", positive='grid'" if self.positive == 'grid' else ''
+        u += f", positive={self.positive!r}" if self.positive != 'pixels' else ''
         u += ", transform='log'" if self.transform == 'log' else ''
         return f'EclipseMap(lmax={self.lmax}, npix={self.npix}{u})'
 
@@ -251,8 +306,9 @@ class EclipseMap:
         return np.linalg.pinv(self.Y2P)
 
     def coefficients(self, pixels):
-        """Harmonic coefficients of pixel values (``(..., npix)`` -> ``(..., ncoef)``)."""
-        return np.asarray(pixels) @ self.P2Y.T
+        """Harmonic coefficients of the parameters (pixel values; ``(..., nparam)`` ->
+        ``(..., ncoef)``)."""
+        return np.asarray(pixels) @ np.asarray(self.matrix).T
 
     def values(self, y, lat, lon):
         """Map values at ``lat``, ``lon`` (degrees) for coefficients ``y`` (``(..., ncoef)``)."""
@@ -261,42 +317,258 @@ class EclipseMap:
         return (np.asarray(y) @ B.T).reshape(np.shape(y)[:-1] + lat.shape)
 
 
-def expand_pixel_priors(priors, maps):
-    """Replace ``pix_<planet>[_<datasets>]`` by one prior per pixel
-    (``pix0_<planet>...``, ``pix1_...``) and check that every pixel has a prior.
+class EigenMap(EclipseMap):
+    """Settings of a planet map fitted with eigenmaps (Rauscher et al. 2018; ThERESA).
 
-    ``maps``: ``{planet: EclipseMap}``. Returns the new prior dict (order kept).
+    The free parameters are the uniform-map flux ``fmap_<planet>`` (the ``Y00``
+    coefficient: the planet flux of a uniformly bright planet) and the weights
+    ``eig1_<planet> ... eig<N>_<planet>`` of the ``N`` strongest eigenmaps. The eigenmaps
+    are the principal components of the light curves of the ``l >= 1`` harmonics at a
+    reference orbit (each light curve's mean removed, since the baseline flux is
+    fitted): combinations of harmonics whose light curves are orthogonal over the
+    data, ranked by their signal. Each is scaled so that its light curve has an rms of
+    1, so a weight is the rms (stellar-flux units) of that component's light curve.
+
+    The eigenmaps are fixed combinations of harmonics: the model stays the exact starry
+    map with its occultation, and the orbit can still be fitted (ThERESA fixes it); away
+    from the reference orbit the basis is just less optimal.
+
+    Parameters
+    ----------
+    lmax : int
+        Degree of the spherical-harmonic expansion (>= 1).
+    ncomp : int or None
+        Number of eigenmaps ``N`` (default: all, ``(lmax + 1)^2 - 1``). Choose ``lmax`` and
+        ``N`` by BIC (:meth:`BroadbandFit.select_eigenmap`).
+    reference : dict or None
+        Orbit at which the eigenmaps are computed: ``{'t0_p1': ..., 'P_p1': ..., 'a_p1': ...,
+        'b_p1': ..., 'p_p1': ...}`` (any parameter names of the fit; others from the
+        prior centres). None: jstark finds it when the fit starts, as the posterior
+        maximum of the same fit with the uniform-eclipse control map (all harmonics free).
+    points : str
+        Data points that define the components: ``'all'`` (default, as ThERESA) or
+        ``'eclipse'`` (only the occultation windows: the basis of the eclipse signal).
+    positive : str
+        Eigenmaps have no pixels to keep the map positive. ``'reject'`` (default): sample
+        without a constraint, then drop the draws whose map is negative anywhere on a
+        2-degree grid: the posterior with a hard positivity prior (``ln Z`` corrected for
+        the positive fraction of the prior; the fraction of draws kept is reported, run
+        longer chains if it is small; JAX NUTS or NSS). ``'grid'``: the soft wall of
+        :class:`EclipseMap` (steep: about half of the NUTS transitions diverge on WASP-43 b).
+        ``'none'``: no constraint (``map_negfrac`` in the summary). The BIC scan of
+        :meth:`BroadbandFit.select_eigenmap` uses the wall for ``'reject'`` (an optimiser
+        follows it well).
+    margin, order, uniform_eclipse
+        As :class:`EclipseMap`.
+    basis : dict or None
+        A computed basis (from :meth:`spec`); normally left to the fit.
+    """
+    kind = 'eigen'
+    group = 'eig'
+
+    def __init__(self, lmax=2, ncomp=None, reference=None, points='all', margin=30., order=20,
+                 uniform_eclipse=False, positive='reject', basis=None):
+        self.lmax = int(lmax)
+        if self.lmax < 1:
+            raise ValueError('EigenMap needs lmax >= 1.')
+        nmax = self.ncoef - 1
+        self.ncomp = nmax if ncomp is None else int(ncomp)
+        if not 0 <= self.ncomp <= nmax:
+            raise ValueError(f'ncomp must be 0 ... {nmax} for lmax={self.lmax}.')
+        self.reference = None if reference is None else {str(k): float(v) for k, v in dict(reference).items()}
+        if points not in ('all', 'eclipse'):
+            raise ValueError("points: 'all' or 'eclipse'.")
+        self.points = points
+        if positive not in ('reject', 'grid', 'none'):
+            raise ValueError("positive: 'reject', 'grid' or 'none' for an EigenMap.")
+        self.positive = positive
+        self.margin, self.order = float(margin), int(order)
+        self.uniform_eclipse = bool(uniform_eclipse)
+        self.transform, self.scale = 'none', None
+        self.lat = self.lon = np.zeros(0)
+        self.npix = 0
+        self._y2p = None
+        self.eigenbasis = None
+        if basis is not None:
+            self.set_basis(**basis)
+
+    @property
+    def first_param(self):
+        return 'fmap'
+
+    @property
+    def nparam(self):
+        return 1 + self.ncomp
+
+    def param_names(self, planet='p1', suffix=''):
+        return [f'fmap_{planet}{suffix}'] + self.group_names(planet, suffix)
+
+    def group_names(self, planet='p1', suffix=''):
+        return [f'eig{k}_{planet}{suffix}' for k in range(1, self.ncomp + 1)]
+
+    pixel_names = param_names
+
+    def set_basis(self, vectors, rms=None, frac=None, reference=None):
+        """Set the eigenmaps: ``vectors`` ``(ncoef - 1, K)`` (coefficients of the ``l >= 1``
+        harmonics, strongest first, ``K >= ncomp``), their light-curve rms before
+        scaling, signal fractions and the reference orbit used."""
+        v = np.asarray(vectors, float)
+        if v.ndim != 2 or v.shape[0] != self.ncoef - 1:
+            raise ValueError(f'Eigenvectors must be ({self.ncoef - 1}, K); got {v.shape}.')
+        if v.shape[1] < self.ncomp:
+            raise ValueError(f'Only {v.shape[1]} eigenmaps have a signal at the reference orbit; '
+                             f'ncomp={self.ncomp} is too many.')
+        self.eigenbasis = dict(vectors=v, rms=None if rms is None else np.asarray(rms, float),
+                          frac=None if frac is None else np.asarray(frac, float),
+                          reference=None if reference is None else {str(k): float(x) for k, x in reference.items()})
+
+    @property
+    def matrix(self):
+        if self.eigenbasis is None:
+            raise RuntimeError('The eigenmaps of this EigenMap are not computed yet: BroadbandFit '
+                               'computes them when the fit starts (or give reference= and call '
+                               'BroadbandFit.fit).')
+        M = np.zeros((self.ncoef, 1 + self.ncomp))
+        M[0, 0] = 1.
+        M[1:, 1:] = self.eigenbasis['vectors'][:, :self.ncomp]
+        return M
+
+    @property
+    def P2Y(self):
+        return self.matrix
+
+    @property
+    def Y2P(self):
+        raise AttributeError('An EigenMap has no pixels.')
+
+    def softplus_scales(self, priors, planet='p1'):
+        return {}
+
+    def eigenmaps(self, lat, lon):
+        """``(K, ...)`` map values of the eigenmaps (unit weight) at ``lat``, ``lon``."""
+        M = self.matrix[:, 1:]
+        return self.values(M.T, lat, lon)
+
+    def spec(self, fingerprint=False):
+        d = dict(kind='eigen', lmax=self.lmax, ncomp=self.ncomp, reference=self.reference,
+                 points=self.points, margin=self.margin, order=self.order,
+                 uniform_eclipse=self.uniform_eclipse, positive=self.positive)
+        if self.eigenbasis is not None and not fingerprint:
+            b = self.eigenbasis
+            d['basis'] = dict(vectors=b['vectors'].tolist(),
+                              rms=None if b['rms'] is None else b['rms'].tolist(),
+                              frac=None if b['frac'] is None else b['frac'].tolist(),
+                              reference=b['reference'])
+        return d
+
+    @classmethod
+    def _from_spec(cls, d):
+        return cls(lmax=d['lmax'], ncomp=d.get('ncomp'), reference=d.get('reference'),
+                   points=d.get('points', 'all'), margin=d.get('margin', 30.), order=d.get('order', 20),
+                   uniform_eclipse=d.get('uniform_eclipse', False), positive=d.get('positive', 'grid'),
+                   basis=d.get('basis'))
+
+    def __repr__(self):
+        u = ', uniform_eclipse=True' if self.uniform_eclipse else ''
+        u += f", positive={self.positive!r}" if self.positive != 'reject' else ''
+        u += ", points='eclipse'" if self.points == 'eclipse' else ''
+        return f'EigenMap(lmax={self.lmax}, ncomp={self.ncomp}{u})'
+
+
+def eigen_basis(lmax, t, t0, per, a, cosi, ecc, w_rad, p, points='all', margin=30., order=20):
+    """Eigenmaps of degree ``lmax`` for a light curve at times ``t`` (days, light-travel
+    delays already applied) and the orbit ``t0, per, a`` (R*), ``cosi``, ``ecc``,
+    ``w_rad`` and radius ratio ``p``.
+
+    The light curves of the ``(lmax + 1)^2 - 1`` harmonics with ``l >= 1`` (planet flux,
+    occultation included, each mean removed) are decomposed by SVD; ``points='eclipse'``
+    uses only the points within ``margin`` minutes of an occultation. Returns
+    ``(vectors, rms, frac)``: ``vectors`` ``(ncoef - 1, K)`` harmonic coefficients of the
+    ``K`` eigenmaps with a signal, strongest first, each scaled to a light curve of rms 1
+    and signed so its largest coefficient is positive; ``rms`` the light-curve rms per
+    unit coefficient norm; ``frac`` the fraction of the summed variance of each.
+    """
+    import jax
+    import jax.numpy as jnp
+    from .jaxfit import emap as _em
+    t = np.asarray(t, float).ravel()
+    n = (int(lmax) + 1) ** 2
+    win = np.flatnonzero(_em.window_mask(t, t0, per, a, cosi, ecc, w_rad, p, margin / 1440.))
+    tj, wj = jnp.asarray(t), jnp.asarray(win)
+
+    def lc(y):
+        return _em.planet_flux(y, tj, t0, per, a, cosi, ecc, w_rad, p, int(lmax), window=wj, order=order)[0]
+    E = np.eye(n)[1:]
+    A = np.concatenate([np.asarray(jax.jit(jax.vmap(lc))(jnp.asarray(E[i:i + 4]))) for i in range(0, n - 1, 4)]).T
+    if points == 'eclipse':
+        if not win.size:
+            raise ValueError('No data points within the eclipse windows.')
+        A = A[win]
+    A = A - A.mean(axis=0)
+    _, S, Vt = np.linalg.svd(A, full_matrices=False)
+    keep = S > S[0] * 1e-8
+    S, V = S[keep], Vt[keep].T
+    rms = S / math.sqrt(A.shape[0])
+    V = V / rms[None, :]
+    big = np.argmax(np.abs(V), axis=0)
+    V = V * np.sign(V[big, np.arange(V.shape[1])])[None, :]
+    frac = S ** 2 / np.sum(S ** 2)
+    return V, rms, frac
+
+
+def expand_map_priors(priors, maps):
+    """Expand group priors of the planet maps and check that every map parameter has a
+    prior: ``pix_<planet>[_<datasets>]`` becomes one prior per pixel (``pix0_<planet>...``)
+    for an :class:`EclipseMap`, ``eig_<planet>[...]`` one per eigenmap weight
+    (``eig1_<planet>...``) for an :class:`EigenMap` (which also needs ``fmap_<planet>``).
+
+    ``maps``: ``{planet: map}``. Returns the new prior dict (order kept).
     """
     out = {}
+    groups = {m.group for m in maps.values()} | {'pix', 'eig'}
     for k, v in priors.items():
         parts = k.split('_')
-        if parts[0] == 'pix' and len(parts) >= 2:
+        if parts[0] in groups and len(parts) >= 2:
             pl = parts[1]
             if pl not in maps:
                 raise ValueError(f'Prior {k}: no planet_map for {pl} (planet_map={{{pl!r}: EclipseMap(...)}}).')
+            if maps[pl].group != parts[0]:
+                raise ValueError(f'Prior {k}: the map of {pl} is {maps[pl]!r}, whose group prior is '
+                                 f'{maps[pl].group}_{pl}.')
             sfx = '_'.join(parts[2:])
-            for name in maps[pl].pixel_names(pl, '_' + sfx if sfx else ''):
+            for name in maps[pl].group_names(pl, '_' + sfx if sfx else ''):
                 out.setdefault(name, v)
         else:
             out[k] = v
+
+    def indexed(k, pl, grp):
+        h = k.split('_')
+        return h[0].startswith(grp) and h[0][len(grp):].isdigit() and h[1:2] == [pl]
+
     for pl, m in maps.items():
+        first = m.first_param
         sfxs = {'_'.join(k.split('_')[2:]) for k in out
-                if k.split('_')[0].startswith('pix') and k.split('_')[0][3:].isdigit()
-                and k.split('_')[1:2] == [pl]}
+                if k.split('_')[0] == first and k.split('_')[1:2] == [pl]}
         if not sfxs:
+            if m.kind == 'eigen':
+                raise ValueError(f'planet_map for {pl} ({m!r}) but no fmap_{pl} prior (uniform-map flux); '
+                                 f'give fmap_{pl} and eig_{pl} (one prior for all {m.ncomp} weights) '
+                                 f'or eig1_{pl} ... eig{m.ncomp}_{pl}.')
             raise ValueError(f'planet_map for {pl} but no pixel priors: give pix_{pl} (one prior for '
                              f'all {m.npix} pixels) or pix0_{pl} ... pix{m.npix - 1}_{pl}.')
         for s in sfxs:
-            need = m.pixel_names(pl, '_' + s if s else '')
+            need = m.param_names(pl, '_' + s if s else '')
             missing = [n for n in need if n not in out]
             if missing:
-                raise ValueError(f'Pixel priors missing: {missing}.')
-            extra = [k for k in out if k.split('_')[0].startswith('pix') and k.split('_')[0][3:].isdigit()
-                     and k.split('_')[1:2] == [pl] and '_'.join(k.split('_')[2:]) == s
-                     and int(k.split('_')[0][3:]) >= m.npix]
+                raise ValueError(f'Map priors missing: {missing}.')
+            extra = [k for k in out if indexed(k, pl, m.group) and '_'.join(k.split('_')[2:]) == s
+                     and k not in need]
             if extra:
-                raise ValueError(f'Priors of pixels the map does not have ({m.npix} pixels): {extra}.')
+                raise ValueError(f'Priors of map parameters the map does not have ({m!r}): {extra}.')
     return out
+
+
+expand_pixel_priors = expand_map_priors
 
 
 # ----------------------------------------------------------------------------

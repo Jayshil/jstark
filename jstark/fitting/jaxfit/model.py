@@ -112,8 +112,9 @@ class JaxModel:
         juliet.fit options (radius-ratio limits of the r1/r2
         parametrisation, maximum eccentricity).
     maps : dict or None
-        ``{planet tag: EclipseMap (or its spec dict)}``: planets with a map, used for
-        every dataset that pixel priors ``pix<k>_<tag>[_...]`` apply to.
+        ``{planet tag: EclipseMap or EigenMap (or its spec dict)}``: planets with a map,
+        used for every dataset that its priors (``pix<k>_<tag>[_...]``, or
+        ``fmap_<tag>[_...]``) apply to.
     """
 
     def __init__(self, data, priors, ld_laws='quadratic', ramps=None, non_linear=None,
@@ -235,9 +236,9 @@ class JaxModel:
 
         eclipse = applies('fp')
         sine, ca = applies('phaseoffset'), applies('C1')
-        has_map = {tag for tag in self.maps if _planet_suffix(P, 'pix0', inst, tag) is not None}
+        has_map = {tag for tag, em in self.maps.items() if _planet_suffix(P, em.first_param, inst, tag) is not None}
         if has_map and (eclipse or sine or ca):
-            raise ValueError(f'Dataset {inst}: a planet map (pixel priors) and fp / phase-curve priors; '
+            raise ValueError(f'Dataset {inst}: a planet map (map priors) and fp / phase-curve priors; '
                              'the map is the eclipse and phase-curve model, give one or the other.')
         cfg = dict(transit=transit and not eclipse, eclipse=eclipse and not transit,
                    traneclipse=transit and eclipse, sine=sine, ca=ca, map=bool(has_map))
@@ -274,12 +275,12 @@ class JaxModel:
                         pp['phaseoffset'] = f'phaseoffset_{tag}{so or ""}'
                 if tag in has_map:
                     em = self.maps[tag]
-                    sf = _planet_suffix(P, 'pix0', inst, tag)
-                    names = em.pixel_names(tag, sf)
+                    sf = _planet_suffix(P, em.first_param, inst, tag)
+                    names = em.param_names(tag, sf)
                     missing = [k for k in names if k not in P]
                     if missing:
                         raise ValueError(f'Dataset {inst}: no priors {missing} for the map of {tag}.')
-                    pp['map'] = dict(names=names, P2Y=jnp.asarray(em.P2Y), lmax=em.lmax, order=em.order,
+                    pp['map'] = dict(names=names, M=jnp.asarray(em.matrix), lmax=em.lmax, order=em.order,
                                      margin=em.margin, uniform=em.uniform_eclipse,
                                      Bpos=jnp.asarray(em.positivity_grid()) if em.positive == 'grid' else None)
                 planets.append(pp)
@@ -494,7 +495,7 @@ class JaxModel:
                 if mp is None or mp['Bpos'] is None or tuple(mp['names']) in seen:
                     continue
                 seen.add(tuple(mp['names']))
-                y = mp['P2Y'] @ jnp.stack([pv[k] for k in mp['names']])
+                y = mp['M'] @ jnp.stack([pv[k] for k in mp['names']])
                 v = jnp.minimum(mp['Bpos'] @ y, 0.) / POSITIVITY_SCALE
                 out = out - 0.5 * jnp.sum(v ** 2)
         return out
@@ -504,7 +505,7 @@ class JaxModel:
         the windows (``win``: indices into the flattened ``tt``; None: no windows)."""
         from . import emap as _em
         mp = pp['map']
-        y = mp['P2Y'] @ jnp.stack([pv[k] for k in mp['names']])
+        y = mp['M'] @ jnp.stack([pv[k] for k in mp['names']])
         te = tt
         if self.light_travel_delay:
             sini = jnp.sqrt(1. - cosi ** 2)
@@ -538,7 +539,7 @@ class JaxModel:
         if self.light_travel_delay:
             te = orbit.light_travel_times(t, t0, P, a, jnp.sqrt(1. - cosi ** 2), ecc, wr, self.stellar_radius)
         mp = pp['map']
-        y = mp['P2Y'] @ jnp.stack([pv[k] for k in mp['names']])
+        y = mp['M'] @ jnp.stack([pv[k] for k in mp['names']])
         f, _ = _em.planet_flux(y, te, t0, P, a, cosi, ecc, wr, p, mp['lmax'], window=None, order=mp['order'])
         rot = _em.rotational_flux(y, jnp.arccos(cosi), _em.rotation_angle(te, t0, P), mp['lmax'])
         z, _ = orbit.sky_separation(te, t0, P, a, cosi, ecc, wr, secondary=True)

@@ -11,6 +11,13 @@
   normalised weight and the Pareto ``k`` of the largest weights (PSIS; ``k > 0.7``: the
   estimate is unreliable). Importance sampling cannot find modes the posterior draws
   missed (fitting_notes 5.18).
+
+Fits that drop draws after sampling (planet maps with ``positive='reject'``) pass
+``accept``, a function of the constrained draws ``(n, ndim) -> (n,)`` booleans: the
+maximum likelihood is taken over accepted points (``penalty`` steers the refinement), and
+the importance weights of rejected proposals are zero, so ``lnZ`` is ``ln`` of the
+evidence integral restricted to accepted parameters (the caller divides by the prior's
+accepted fraction).
 """
 import math
 
@@ -24,20 +31,27 @@ __all__ = ['max_loglike', 'importance_lnz', 'bic']
 
 
 def _z_draws(model, results):
+    # all draws of the chains: the proposal follows the sampled (unconstrained) posterior
     x = results.samples.reshape(-1, results.samples.shape[-1])
     ps = model.prior_set
     return np.array([ps.unconstrain(xi) for xi in x])
 
 
-def max_loglike(model, results, maxiter=2000):
+def max_loglike(model, results, maxiter=2000, penalty=None, accept=None):
     """``(ln L_max, x_max)``: the largest log-likelihood of the posterior draws, refined by
-    L-BFGS on the log-likelihood (in the unconstrained space)."""
+    L-BFGS on the log-likelihood (in the unconstrained space). ``penalty(x)`` (JAX) is added
+    to the log-likelihood during the refinement; a refined point that ``accept`` rejects is
+    not used."""
     from scipy.optimize import minimize
-    ll = results.loglike.ravel()
-    x = results.samples.reshape(-1, results.samples.shape[-1])
+    x, ll = results.flat()
     i = int(np.nanargmax(ll))
     z0 = model.prior_set.unconstrain(x[i])
-    f = jax.jit(jax.value_and_grad(lambda z: -model._log_likelihood(model.prior_set.constrain(z)[0], model.data)))
+
+    def objective(z):
+        q = model.prior_set.constrain(z)[0]
+        v = model._log_likelihood(q, model.data)
+        return -(v + penalty(q)) if penalty is not None else -v
+    f = jax.jit(jax.value_and_grad(objective))
 
     def fun(z):
         v, g = f(jnp.asarray(z))
@@ -47,9 +61,10 @@ def max_loglike(model, results, maxiter=2000):
         return v, g
     r = minimize(fun, z0, jac=True, method='L-BFGS-B', options=dict(maxiter=maxiter))
     best, xb = float(ll[i]), x[i]
-    if np.isfinite(r.fun) and -r.fun > best:
-        best = -float(r.fun)
-        xb = np.asarray(model.prior_set.constrain(jnp.asarray(r.x))[0])
+    xr = np.asarray(model.prior_set.constrain(jnp.asarray(r.x))[0])
+    lr = float(model._log_likelihood(jnp.asarray(xr), model.data))
+    if np.isfinite(lr) and lr > best and (accept is None or bool(accept(xr[None])[0])):
+        best, xb = lr, xr
     return best, xb
 
 
@@ -89,11 +104,12 @@ def _pareto_k(lw):
 
 
 def importance_lnz(model, results, nsamples=40000, df=5., scale=1.5, defensive=0.1, def_scale=3.,
-                   seed=0, batch=512):
+                   seed=0, batch=512, accept=None):
     """``ln Z`` of a JAX fit by importance sampling from its posterior draws.
 
     Returns a dict: ``lnZ``, ``lnZerr`` (from the weight variance), ``ess``,
-    ``max_weight`` (largest normalised weight), ``pareto_k``, ``nsamples``.
+    ``max_weight`` (largest normalised weight), ``pareto_k``, ``nsamples``; with
+    ``accept``, also ``accepted`` (fraction of the weight on accepted proposals).
     """
     zs = _z_draws(model, results)
     mu = zs.mean(axis=0)
@@ -120,11 +136,22 @@ def importance_lnz(model, results, nsamples=40000, df=5., scale=1.5, defensive=0
         lp.append(np.asarray(f(jnp.asarray(zc)))[:k])
     lp = np.concatenate(lp)
     lw = np.where(np.isfinite(lp), lp - np.asarray(lq), -np.inf)
+    frac = None
+    if accept is not None:
+        cons = jax.jit(jax.vmap(lambda q: model.prior_set.constrain(q)[0]))
+        xs = np.concatenate([np.asarray(cons(jnp.asarray(z[i:i + batch]))) for i in range(0, nsamples, batch)])
+        ok = np.asarray(accept(xs), bool)
+        w_all = np.exp(lw - np.max(lw))
+        frac = float(np.sum(w_all[ok]) / np.sum(w_all))
+        lw = np.where(ok, lw, -np.inf)
     lnz = float(logsumexp(lw) - math.log(nsamples))
     w = np.exp(lw - lw.max())
     ess = float(w.sum() ** 2 / np.sum(w ** 2))
     wn = w / w.sum()
     # relative standard error of the mean weight -> error of ln Z
     rel = float(np.std(w) / (np.mean(w) * math.sqrt(nsamples)))
-    return dict(lnZ=lnz, lnZerr=rel, ess=ess, max_weight=float(wn.max()),
-                pareto_k=_pareto_k(lw[np.isfinite(lw)]), nsamples=int(nsamples))
+    out = dict(lnZ=lnz, lnZerr=rel, ess=ess, max_weight=float(wn.max()),
+               pareto_k=_pareto_k(lw[np.isfinite(lw)]), nsamples=int(nsamples))
+    if frac is not None:
+        out['accepted'] = frac
+    return out
