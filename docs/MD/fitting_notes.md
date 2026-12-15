@@ -2843,6 +2843,129 @@ prior). Longer chains compensate for dropped draws.
   one-shot NumPy check of 4e5 draws x 16200 grid points (~50 GB) had to be stopped:
   always chunk.
 
+### 5.23 Spectroscopic eclipse maps (2026-12-14/15, Phases 1-5)
+
+Plan agreed with the user 2026-12-14 (all recommendations accepted): eigenmaps per bin
+with one basis from the white light; same N in every bin (white-light BIC choice;
+per-bin selection only as a diagnostic); orbit fixed from the white light; map priors
+user-supplied, `scale_map_priors` as an explicit helper; per-bin model comparison off
+by default; temperature maps from a user-supplied stellar flux; WASP-43 b with Bell's
+11 bins and 3-4 wide bins. Phases: 1 plumbing (done), 2 batched NUTS (window padding; done),
+3 map cube / plots / temperatures, 4 WASP-43 b, 5 docs + report.
+
+Expectation: white-light map vs uniform control dlnL ~23, only ~13 from ingress/egress;
+it scales with S/N^2, so ~1-3 per 0.5 um bin: narrow-bin maps mostly follow the phase
+curve.
+
+**Phase 1.**
+- `SpectroscopicFit(planet_map=...)`: each bin's BroadbandFit gets a copy (from the
+  spec, so no shared state across processes); a juliet sampler is an error.
+- Shared basis (`_setup_map_basis`): the map's own basis if it has one (e.g. the
+  white-light fit's EigenMap), else the one stored in `jstark_spectroscopic.json` (same
+  map settings), else computed once from the first bin to run (`_setup_eigenmaps` of
+  its BroadbandFit: reference = control posterior max, orbit fixed -> white-light
+  geometry). Stored in the run record; `SpectroscopicFit.load` restores it. Bin
+  fingerprints exclude the basis (as for white light).
+- Spectrum: map rows of each bin's summary become columns (they are 'derived');
+  new `positive_kept` column (from `summary().meta['positive_kept']`, dropped if no
+  bin has one).
+- `scale_map_priors(priors, factor, planet)`: fmap/eig*/pix* (any dataset suffix)
+  hyperparameters x factor for uniform, loguniform, normal, truncatednormal,
+  lognormal, modjeffreys, fixed; other kinds error.
+- Tests: `test_spectroscopic_eigenmaps_per_bin` (3 channels with hot spots -25, 0,
+  +25 deg, lmax 1 eigenmaps, orbit fixed: per-bin hot spots recovered and ordered;
+  bins share the basis; reload and rerun reuse it; numpyro-nuts one bin at a time
+  gives the same basis and hot spot; ~1 min), `test_scale_map_priors`.
+- blackjax-nuts runs the bins batched; that works already (the test uses it) but
+  pads `win_p1` to the data length (Phase 2). nproc > 1 uses the same worker as
+  numpyro (not tested separately: process spawning).
+
+**Phase 2 (2026-12-14).** `batch.stack_data` padded every data key to the longest
+dataset, including `win_<planet>` (indices of the points near eclipses), so the
+occultation was computed at every point (correct: `.at[w].set` with repeated indices,
+but the windows' speed-up lost). Now `win_*` keys are padded only to the longest window
+among the fits, with copies of the last index (`_pad_index`; index 0 for an empty
+window). A fit's own indices stay valid because data padding appends points.
+- WASP-43 b (Bell LC, L2N6 model, 8369 points, window 2850): same log density,
+  gradient 5.6 ms vs 8.7 ms with the old padding.
+- Test `test_batched_map_bins_match_their_own_models`: 3 bins, bin 2 missing 40
+  points inside the window (fewer points and a shorter window, same structure); for
+  5 prior draws per bin the shared batched log density (stacked data, hyper, fixed)
+  equals the bin's own `_log_density` to 1e-8 relative; stacked window shape =
+  longest window. Together with Phase 1's numpyro-vs-batched hot spot, this covers
+  "batched = one at a time".
+
+**Phase 3 (2026-12-14).** Map cube, temperatures, plots.
+- `MapCube` (maps.py; `SpectroscopicFit.map_cube(planet, nsamples=2000, step=2,
+  teff_star=None, stellar_flux=None, bins=None)`): one bin loaded at a time (a
+  generator; each MapPosterior is summarised and released before the next, ~0.26 GB
+  per bin for lmax 2 at 2000 draws instead of ~3 GB for 11 bins). Keeps per bin the
+  median map and 68 % interval, the latitude-averaged profile of every draw (2 deg),
+  the per-draw quantities and p; with a stellar temperature or flux, brightness
+  temperatures over the bin's band (64 wavelengths, flat response): maps (median,
+  68 %) and per-draw profile temperatures. Bins with fewer kept draws are padded
+  with NaN. `quantity(name)`, `longitude_spectrum(lon, what='flux'|'temperature')`
+  (periodic interpolation), `save`/`load` (npz). Saved as `map_cube_<planet>.npz`.
+- Plots (mapplots.py): `plot_hotspot_spectrum(cube, quantities, white=fit or
+  MapPosterior)` (white light as bands), `plot_map_grid(cube, what, ncols,
+  projection, common)` (one panel per bin; common colour scale default for
+  temperatures), `plot_longitude_spectra(cube, lons=(0, 90, 180, -90), what)`.
+- Test: `test_spectroscopic_eigenmaps_per_bin` extended (shapes, quantities vs the
+  Spectrum columns, temperature monotonic in flux, longitude_spectrum periodic,
+  save/load, plots run).
+
+**Phase 4 (2026-12-15 night): WASP-43 b.** Runs in `jwst-ers/.../fits/emap/`
+(`run_spec.py`, `run_spec.sh`). Per bin: orbit (t0, a, b) and the ramp timescale fixed
+from the white-light L2N4 eigen fit (`bell_eig_l2_n4_free_none`), its eigen basis shared,
+`positive='reject'`, fmap U(0, 0.02), eig N(0, 2e-3), Rp/R*, q1, q2, ramp amplitude and
+linear terms (time, dy, ds) free; 4 chains x 500 + 500; nproc=2. Uniform-eclipse control
+per bin (same basis, same priors); mapping signal = lnL_max(map) - lnL_max(control)
+(`model_comparison(evidence=False)`).
+- Ramp timescale: free per bin (first run, `spec_bell_11_map_taufree`, bins 0-1 only)
+  it went to 0.6 +- 0.3 d (white light 0.103 +0.035/-0.019 d): a slow baseline
+  degenerate with the phase curve. 100-190 NUTS steps per draw, 69-184 divergences,
+  64-87 min per bin. Fixed: 8-11 steps, no divergences, ~4 min per bin. lnL_max
+  free - fixed: +1.3 and -0.3 (BIC prefers fixed by 6-10), but the posteriors moved:
+  bin 0 Fnight 1319 -> 1089 ppm (Bell 1161 +- 83), offset 8.3 -> 4.6 deg, hot spot
+  6.0 -> 1.7 deg (~3 sigma). Narrow-bin nightsides and offsets are limited by the ramp
+  model, not by the noise.
+- Bug found and fixed: `model_comparison` on a freshly loaded `positive='reject'` fit
+  failed (TracerArrayConversionError): `_map_wall` built the positivity grid for the
+  first time inside the jitted L-BFGS objective, where every jnp op is traced.
+  `_positivity_checks` now runs under `jax.ensure_compile_time_eval()`; regression
+  check added to `test_eigenmap_fit_reference_reload_and_selection`.
+- Bell 11 bins (0.5 um, Bell's own light curves): all R-hat <= 1.008, no divergences,
+  99.75-100 % of draws positive. Fday within 0.33 sigma of Bell's published phase-0.5
+  spectrum in every bin (-20 ... +22 ppm); Fnight within 0.8 sigma (-72 ... +88 ppm).
+  Mapping signal per bin 1.1-6.3 (bin 10: -0.35), sum 31.0 (white-light pixel map 23;
+  information adds over bins, plus fitted noise). Hot spot (lat-averaged) 1.7-3.0 deg at
+  5-7 um (except 6.4 at 5.75), rising to 13.4 at 8.75, ~7 at 9-10.5 um; phase-curve
+  offsets follow (4.6-12 deg). Substellar brightness temperature 1640-1860 K, every
+  longitude cooler near 7 um (6.75 or 7.25 um bin; could be water, the blackbody star or
+  bin systematics); antistellar 760-970 K; east terminator 125-195 K above west.
+- Bell 3 wide bins (5-7, 7-9, 9-10.5): hot spot 3.5, 9.1, 6.8 deg; mapping signal 17.2,
+  7.8, 3.4 (sum 28.3): the 5-7 um bin carries most of the eclipse-map information.
+- Latitudes: +9.5 to +12 deg everywhere: pinned by the N=4 basis (no north-south
+  eigenmap), as in the white light; not a measurement.
+- Our reduction (rscdoff optimal spectra; its own white-light L2N4 fit
+  `ours_eig_l2_n4_free_none`: hot spot 4.75 +0.65/-0.60, offset 6.6 +- 0.4, Fday 5678 +- 19,
+  Fnight 1495 +- 38 ppm, R-hat 1.003, 0 div, 49 min; Bell's edges mapped linearly to the
+  2024 wavecal): R-hat <= 1.006, 0 div, 99.25-100 % kept. vs Bell LCs bin by bin: hot spot
+  within 1.3 sigma in 9/11 (5.75, 6.25 um: -2.3, +2.5 sigma); Fday within 1.8 sigma;
+  Fnight within 1.4 sigma below 7.5 um, but lower in every bin beyond (110-430 ppm,
+  0.8-2.2 sigma each): the known reduction-level nightside gap from the phase-curve work
+  (5.7 and later), not a mapping effect. Mapping signal sum 29.6 (Bell 31.0).
+- Timing (Mac, nproc=2, 4 x 500 + 500): ~4 min per narrow bin, ~25 min per 11-bin map
+  run incl. lnL and cube; controls ~1 min per bin.
+
+**Phase 5 (2026-12-15).** User guide: map cube, plots, ramp-timescale advice. Report v10
+(1797300187-7788) has the new section "Maps per wavelength" (`report/spec_fig.py`,
+`spec_numbers.json`). Plot fixes: `plot_map_grid` constrained layout, legend of
+`plot_longitude_spectra` above the axes. DECIDED (user, 2026-12-15): fixing the ramp
+timescale from the white light is a per-case choice, not a default (free per bin unless
+fixed; fixed for WASP-43 b); report v11 1797326251-6464. Open: latitudes per bin with N=6, nightside gap of our reduction, a cosmetic contour
+streak on Mollweide axes.
+
 ## 6. Open issues and next steps
 
 - [x] Phase 2: `SpectroscopicFit` (per bin, all datasets covering it,

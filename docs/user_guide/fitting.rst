@@ -994,3 +994,70 @@ make 90-100 % of prior maps negative somewhere, and with more pixels than
 coefficients their posterior could not be sampled on WASP-43 b: the
 directions the data leave free spread over all decades. Use them, if at all,
 with ``EclipseMap(npix=(lmax + 1)**2, transform='log')``.
+
+**Maps per wavelength bin.** ``SpectroscopicFit(..., planet_map=...)`` fits one
+map in every bin (JAX samplers only), normally with the orbit fixed from the
+white light (``channel_priors``). Each bin gets a copy of the map with its own
+priors. With an ``EigenMap`` all bins share one basis, so eigenmap ``k`` is
+the same pattern at every wavelength and the weights can be compared: pass the
+white-light fit's map (``planet_map=bb.planet_maps['p1']``, its basis and
+``ncomp``), or a new ``EigenMap``, whose basis is then computed once from the
+first bin when the run starts and stored with the run. Map priors per bin are
+yours; :func:`~jstark.fitting.scale_map_priors` scales the white-light ones by
+a factor, e.g. the ratio of the bin's eclipse depth to the white-light depth
+from an earlier fit::
+
+    from jstark.fitting import SpectroscopicFit, scale_map_priors
+
+    pri_ch = bb.channel_priors()               # orbit fixed from the white light
+    pri_ch.update({'fmap_p1': ('uniform', [0., 0.02]), 'eig_p1': ('normal', [0., 2e-3])})
+
+    def priors(info):                          # info: index, wave, lo, hi, datasets
+        return scale_map_priors(pri_ch, depth_ratio(info['wave']))
+
+    sf = SpectroscopicFit({'LRS': lc}, priors=priors, out_folder='spec_map', edges=edges,
+                          linear=['time'], planet_map=bb.planet_maps['p1'])
+    spec = sf.run(sampler='blackjax-nuts', light_travel_delay=True, stellar_radius=0.665)
+    spec['wave'], spec['hotspot_lon_p1_deg'], spec['fday_p1_ppm'], spec['positive_kept']
+
+The ``Spectrum`` gets the per-bin map quantities (``fday``, ``fnight``,
+``pcoffset``, ``hotspot_lon``, ``hotspot_lat``, ``map_min``, ...) and the
+fraction of draws kept by ``positive='reject'``; ``sf.bin_result(i).planet_map()``
+gives the posterior map of bin ``i``. Expect much less spatial information per
+bin than in the white light: the eclipse-mapping signal grows with the square
+of the signal-to-noise ratio, so splitting a light curve into ``n`` bins leaves
+each roughly ``1/n`` of it. With many narrow bins the maps mostly follow the
+phase curve; a few wide bins keep more of the eclipse shape.
+
+Check what a single bin can constrain. The ramp timescale is free in every bin
+by default; whether to fix it depends on the data. On WASP-43 b (MIRI LRS, 0.5
+micron bins) a free timescale wandered from the white-light 0.1 d to ~0.6 d, where
+the ramp becomes a slow baseline that trades off against the phase curve: NUTS
+needed 100-190 steps per draw (with divergences) instead of ~10, and the nightside
+flux and phase offset moved by ~3 sigma, with no gain in likelihood. There, fixing
+the timescale from the white light
+(``pri_ch.update(bb.channel_priors(fix=['ramptau']))``, the amplitude stays free)
+removed both problems. Signs that a bin needs it: a per-bin timescale far from
+the white-light one with a wide posterior, many NUTS steps per draw, or
+divergences.
+
+The maps of all bins together form a :class:`~jstark.fitting.MapCube`
+(``sf.map_cube()``, saved as ``<out_folder>/map_cube_p1.npz``; read with
+``MapCube.load``). It loads one bin at a time and keeps summaries: the median
+map and its 68 % interval per bin, the latitude-averaged longitude profile of
+every draw, the per-draw quantities, and, with ``teff_star`` (K) or
+``stellar_flux`` (a function of wavelength), brightness temperatures over each
+bin's band::
+
+    from jstark.fitting import mapplots
+
+    cube = sf.map_cube(teff_star=4400.)
+    cube.quantity('hotspot_lon')                 # wave, median, err+, err-
+    cube.longitude_spectrum(0., what='temperature')   # substellar spectrum (K)
+    mapplots.plot_hotspot_spectrum(cube, white=bb)    # hot spot, offset vs wavelength
+    mapplots.plot_map_grid(cube, what='temperature')  # one map per bin, common scale
+    mapplots.plot_longitude_spectra(cube, what='temperature')  # 0, 90, 180, -90 deg
+
+The cube's quantities come from ``nsamples`` posterior draws per bin (default
+2000), so their medians can differ slightly from the ``spectrum()`` columns,
+well within the errors.

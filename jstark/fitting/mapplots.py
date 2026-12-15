@@ -11,7 +11,8 @@ import numpy as np
 import matplotlib.pyplot as plt
 
 __all__ = ['plot_map', 'plot_map_summary', 'plot_disk', 'plot_hotspot', 'plot_lon_profile',
-           'plot_eclipse_signal', 'eclipse_signal']
+           'plot_eclipse_signal', 'eclipse_signal', 'plot_hotspot_spectrum', 'plot_map_grid',
+           'plot_longitude_spectra']
 
 
 def _edges(c):
@@ -248,3 +249,109 @@ def plot_eclipse_signal(fit, name, planet='p1', binsize=10. / 1440, window=1.6 /
         if j == 0:
             b.set_ylabel('Residuals (ppm)')
     return axs
+
+
+
+# ---------------------------------------------------------------------- spectroscopic maps
+_QLABEL = {'hotspot_lonmean': 'Hot spot, latitude-averaged (deg east)',
+           'hotspot_lon': 'Hot-spot longitude (deg east)', 'hotspot_lat': 'Hot-spot latitude (deg)',
+           'offset': 'Phase-curve offset (deg east)', 'fday': 'Dayside flux (ppm)',
+           'fnight': 'Nightside flux (ppm)', 'amp': 'Phase-curve amplitude (ppm)', 'map_min': 'Map minimum (ppm)'}
+_PPM = ('fday', 'fnight', 'fmax', 'fmin', 'amp', 'map_min')
+
+
+def plot_hotspot_spectrum(cube, quantities=('hotspot_lonmean', 'offset'), white=None, ax=None,
+                          colors=('C0', 'C1')):
+    """Per-bin quantities of a :class:`~jstark.fitting.maps.MapCube` against wavelength
+    (median and 68 %; default the latitude-averaged hot spot and the phase-curve offset).
+    ``white``: the white-light :class:`MapPosterior` (or a fit with a map), drawn as
+    bands of the same quantities."""
+    if ax is None:
+        _, ax = plt.subplots(figsize=(6.5, 3.8))
+    if white is not None and not hasattr(white, 'quantities'):
+        white = white.planet_map(cube.meta.get('planet', 'p1'))
+    xerr = [cube.wave - cube.wave_lo, cube.wave_hi - cube.wave]
+    for k, (name, c) in enumerate(zip(quantities, colors)):
+        sc = 1e6 if name in _PPM else 1.
+        w, m, ep, em = cube.quantity(name)
+        ax.errorbar(w + 0.03 * k, m * sc, yerr=[em * sc, ep * sc], xerr=xerr if k == 0 else None, fmt='o',
+                    color=c, ms=4, capsize=0, label=_QLABEL.get(name, name))
+        if white is not None:
+            lo, md, hi = np.percentile(white.quantities[name] * sc, [15.865, 50, 84.135])
+            ax.axhspan(lo, hi, color=c, alpha=0.12, lw=0)
+            ax.axhline(md, color=c, lw=0.8, ls='--')
+    if all(n not in _PPM for n in quantities):
+        ax.axhline(0, color='0.5', lw=0.6)
+    ax.set_xlabel('Wavelength (micron)')
+    ax.set_ylabel('deg east' if all(n not in _PPM for n in quantities) else 'ppm')
+    ax.legend(fontsize=8, frameon=False)
+    return ax
+
+
+def plot_map_grid(cube, what='flux', ncols=4, projection='mollweide', cmap='inferno', common=None,
+                  hotspot=True):
+    """The median map of every bin of a :class:`~jstark.fitting.maps.MapCube`
+    (``what='flux'`` in ppm or ``'temperature'`` in K), one panel per bin.
+    ``common``: one colour scale for all panels (default: for temperatures only;
+    fluxes differ between bins by the star's and planet's spectra)."""
+    if what == 'flux':
+        F, unit = cube.median * 1e6, 'ppm'
+    elif what == 'temperature':
+        if cube.temperature is None:
+            raise ValueError('No temperatures: make the cube with teff_star or stellar_flux.')
+        F, unit = cube.temperature['median'], 'K'
+    else:
+        raise ValueError("what: 'flux' or 'temperature'.")
+    common = (what == 'temperature') if common is None else bool(common)
+    vmin, vmax = (np.nanmin(F), np.nanmax(F)) if common else (None, None)
+    nb = len(F)
+    nrow = int(np.ceil(nb / ncols))
+    rect = projection == 'rect'
+    fig = plt.figure(figsize=(3.6 * min(ncols, nb), (2.6 if rect else 1.9) * nrow + (0.8 if common else 0.)),
+                     layout='constrained')
+    lo_e, la_e = _edges(cube.lon), _edges(cube.lat)
+    X, Y, sc = (lo_e, la_e, 1.) if rect else (np.radians(lo_e), np.radians(la_e), np.pi / 180.)
+    pc = None
+    for i in range(nb):
+        ax = fig.add_subplot(nrow, min(ncols, nb), i + 1, projection=None if rect else projection)
+        pc = ax.pcolormesh(X, Y, F[i], cmap=cmap, shading='flat', vmin=vmin, vmax=vmax, rasterized=True)
+        if np.isfinite(F[i]).any():
+            _contours(ax, cube.lon * sc, cube.lat * sc, F[i])
+        if hotspot:
+            hl = np.nanmedian(cube.quantities['hotspot_lon'][i])
+            ha = np.nanmedian(cube.quantities['hotspot_lat'][i])
+            ax.plot([hl * sc], [ha * sc], 'o', color='c', ms=4, mec='k')
+        ax.plot([0], [0], '+', color='w', ms=8, mew=1.2)
+        if rect:
+            ax.set_xlim(-180, 180)
+            ax.set_ylim(-90, 90)
+        else:
+            ax.grid(True, color='0.6', lw=0.4, alpha=0.6)
+            ax.set_xticklabels([])
+            ax.set_yticklabels([])
+        ax.set_title(f'{cube.wave_lo[i]:.3g}-{cube.wave_hi[i]:.3g} um', fontsize=9)
+        if not common:
+            plt.colorbar(pc, ax=ax, orientation='horizontal', pad=0.05, fraction=0.06, label=unit)
+    if common and pc is not None:
+        fig.colorbar(pc, ax=fig.axes, orientation='horizontal', shrink=0.5, aspect=40,
+                     label=f'{"Brightness temperature" if what == "temperature" else "Map value"} ({unit})')
+    return fig
+
+
+def plot_longitude_spectra(cube, lons=(0., 90., 180., -90.), what='flux', ax=None, labels=None):
+    """Spectra of the latitude-averaged map at fixed longitudes (default the substellar
+    point, the evening (east) terminator, the antistellar point and the morning (west)
+    terminator), as flux (ppm) or brightness temperature (K)."""
+    if ax is None:
+        _, ax = plt.subplots(figsize=(6.5, 3.8))
+    names = {0.: 'substellar', 90.: 'east terminator', 180.: 'antistellar', -90.: 'west terminator'}
+    sc = 1e6 if what == 'flux' else 1.
+    for k, lon in enumerate(lons):
+        w, m, ep, em = cube.longitude_spectrum(lon, what=what)
+        lab = labels[k] if labels is not None else f'{lon:+.0f} deg ({names.get(float(lon), "")})'.replace(' ()', '')
+        ax.errorbar(w + 0.02 * (k - len(lons) / 2), m * sc, yerr=[em * sc, ep * sc], fmt='o-', ms=3, lw=1,
+                    capsize=0, label=lab)
+    ax.set_xlabel('Wavelength (micron)')
+    ax.set_ylabel('Latitude-averaged map (ppm)' if what == 'flux' else 'Brightness temperature (K)')
+    ax.legend(fontsize=8, frameon=False, ncol=min(len(lons), 4), loc='lower center', bbox_to_anchor=(0.5, 1.0))
+    return ax

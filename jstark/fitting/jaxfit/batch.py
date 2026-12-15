@@ -14,7 +14,10 @@ on a GPU, 1 on a CPU). Each fit keeps its own step size and mass matrix.
 * Datasets of different lengths (points dropped in some bins) are padded to
   the longest with a ``mask``; padded points leave the likelihood exactly
   (white noise: left out of the sums; GP: zero residual, a huge variance and
-  their constant terms taken off).
+  their constant terms taken off). The occultation windows of planet maps
+  (``win_<planet>``: indices of the points near eclipses) are padded only to the
+  longest window, with copies of their last index (the same point computed twice).
+  The fit's own points keep their indices, since padding adds points at the end.
 * Starting points and the whitening (Laplace covariance at the posterior
   maximum) are found per fit as in :func:`~jstark.fitting.jaxfit.run_sampler`,
   with the shared compiled function.
@@ -86,6 +89,17 @@ def _pad(name, key, a, n):
     return np.concatenate([a, np.repeat(a[-1:], k, axis=0)])
 
 
+def _pad_index(a, n):
+    """Pad the index array ``a`` to ``n`` entries with copies of its last index (index 0
+    for an empty window: a point that no eclipse window covers, where the occultation
+    then gives the unocculted flux)."""
+    a = np.asarray(a, int)
+    if a.size >= n:
+        return a
+    fill = a[-1] if a.size else 0
+    return np.concatenate([a, np.full(n - a.size, fill, int)])
+
+
 def stack_data(models):
     """Batched arguments of the shared log density of ``models`` (one structure):
     ``(data, hyper, fixed)`` with a leading axis over the fits; datasets padded to the
@@ -97,6 +111,10 @@ def stack_data(models):
         nmax = max(npts)
         d = {}
         for key in t.data[n]:
+            if key.startswith('win_'):         # indices into the points, not one value per point
+                nw = max(int(np.shape(m.data[n][key])[0]) for m in models)
+                d[key] = jnp.asarray(np.stack([_pad_index(m.data[n][key], nw) for m in models]))
+                continue
             d[key] = jnp.asarray(np.stack([_pad(n, key, m.data[n][key], nmax) for m in models]))
         d['mask'] = jnp.asarray(np.stack([np.arange(nmax) < k for k in npts]).astype(float))
         data[n] = d

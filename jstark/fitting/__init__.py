@@ -33,9 +33,9 @@ from .priors import build_priors, normalise_priors, model_report  # noqa: F401
 from .fit import BroadbandFit, red_noise_beta  # noqa: F401
 from .spectroscopic import SpectroscopicFit, Spectrum, restrict_priors, make_bins  # noqa: F401
 from .plots import julietPlots  # noqa: F401
-from .maps import EclipseMap, EigenMap, lognormal_prior  # noqa: F401
+from .maps import EclipseMap, EigenMap, MapCube, lognormal_prior, scale_map_priors  # noqa: F401
 
 __all__ = ['LightCurves', 'BroadbandFit', 'SpectroscopicFit', 'Spectrum', 'julietPlots',
            'restrict_priors', 'make_bins', 'build_priors', 'normalise_priors',
            'model_report', 'as_lightcurves', 'check_name', 'red_noise_beta', 'EclipseMap', 'EigenMap',
-           'lognormal_prior']
+           'MapCube', 'lognormal_prior', 'scale_map_priors']

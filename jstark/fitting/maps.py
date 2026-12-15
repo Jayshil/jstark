@@ -56,7 +56,7 @@ import re
 
 import numpy as np
 
-__all__ = ['EclipseMap', 'EigenMap', 'lognormal_prior', 'default_npix', 'fibonacci_grid',
+__all__ = ['EclipseMap', 'EigenMap', 'MapCube', 'lognormal_prior', 'scale_map_priors', 'default_npix', 'fibonacci_grid',
            'expand_pixel_priors', 'expand_map_priors', 'eigen_basis', 'MapPosterior', 'map_from_fit',
            'brightness_temperature']
 
@@ -118,6 +118,42 @@ def lognormal_prior(mean, sd):
     from .priors import lognormal_log_parameters
     lognormal_log_parameters(mean, sd)          # checks
     return ('lognormal', [float(mean), float(sd)])
+
+
+_SCALE_ALL = ('uniform', 'loguniform', 'jeffreys', 'normal', 'truncatednormal', 'lognormal',
+              'fixed', 'modjeffreys')
+
+
+def scale_map_priors(priors, factor, planet='p1'):
+    """``priors`` with the map priors of ``planet`` scaled by ``factor``: ``fmap``, the
+    eigenmap weights (``eig``, ``eig1`` ...) and the pixels (``pix``, ``pix0`` ...), with
+    or without a dataset suffix. Map values and weights are in units of the stellar flux,
+    so a bin whose eclipse is ``factor`` times the white-light one gets the white-light
+    priors times ``factor`` (every hyperparameter of uniform, log-uniform, normal,
+    truncated-normal, log-normal, modified-Jeffreys and fixed priors). Other priors are
+    returned unchanged. Called explicitly, e.g. in the ``priors`` function of a
+    :class:`~jstark.fitting.SpectroscopicFit`::
+
+        def priors(info):
+            return scale_map_priors(white_priors, depth_ratio(info['wave']))
+    """
+    factor = float(factor)
+    if not factor > 0:
+        raise ValueError(f'factor must be positive, got {factor}.')
+    pat = re.compile(rf'^(fmap|eig\d*|pix\d*)_{planet}(_.*)?$')
+    out = {}
+    for name, p in priors.items():
+        if not pat.match(name):
+            out[name] = p
+            continue
+        kind, h = (p['distribution'], p['hyperparameters']) if isinstance(p, dict) else p
+        k = str(kind).lower()
+        if k not in _SCALE_ALL:
+            raise ValueError(f'Prior {name}: cannot scale a {kind} prior.')
+        hs = (np.atleast_1d(np.asarray(h, float)) * factor).tolist()
+        hs = hs[0] if k == 'fixed' and np.ndim(h) == 0 else hs
+        out[name] = {'distribution': kind, 'hyperparameters': hs} if isinstance(p, dict) else (kind, hs)
+    return out
 
 
 class EclipseMap:
@@ -750,6 +786,160 @@ def brightness_temperature(intensity_ratio, wave, response=None, teff_star=None,
     r = np.asarray(intensity_ratio, float) * Istar
     out = np.interp(np.log(np.clip(r, 1e-300, None)), np.log(IB), T, left=np.nan, right=np.nan)
     return np.where(r > 0, out, np.nan)
+
+
+_PCT = (15.865, 50., 84.135)
+
+
+def _band(lo, hi, n=64):
+    return np.linspace(float(lo), float(hi), n)
+
+
+class MapCube:
+    """Planet maps of the wavelength bins of a :class:`~jstark.fitting.SpectroscopicFit`
+    (from :meth:`~jstark.fitting.SpectroscopicFit.map_cube`).
+
+    Per bin it keeps summaries, not every posterior map: the median map and its 68 %
+    interval, the latitude-averaged longitude profile of every draw (2-degree steps),
+    and the per-draw quantities of :class:`MapPosterior` (``hotspot_lon``, ``fday``,
+    ...). With a stellar temperature or spectrum it also keeps brightness temperatures
+    (band of each bin, flat response). Bins with fewer draws (``positive='reject'``)
+    are padded with NaN.
+
+    Attributes
+    ----------
+    wave, wave_lo, wave_hi, bins : ndarray
+        ``(nbin,)`` bin centres, edges (micron) and indices.
+    lat, lon : ndarray
+        Map grid (degrees).
+    median, lo, hi : ndarray
+        ``(nbin, nlat, nlon)`` median and 68 % interval of the map (stellar-flux units).
+    profile_lon : ndarray
+        Longitudes (degrees) of :attr:`profiles`.
+    profiles : ndarray
+        ``(nbin, ndraw, nlon)`` latitude-averaged map per draw (``cos(lat)`` weights).
+    quantities : dict
+        ``{name: (nbin, ndraw)}`` per-draw quantities.
+    p : ndarray
+        ``(nbin, ndraw)`` radius ratio per draw (for temperatures).
+    temperature : dict or None
+        ``median``, ``lo``, ``hi`` maps ``(nbin, nlat, nlon)`` and ``profiles``
+        ``(nbin, ndraw, nlon)`` in K; None without a stellar temperature or spectrum.
+    """
+
+    _ARRAYS = ('wave', 'wave_lo', 'wave_hi', 'bins', 'lat', 'lon', 'median', 'lo', 'hi', 'profile_lon',
+               'profiles', 'p')
+
+    def __init__(self, **kw):
+        for k in self._ARRAYS:
+            setattr(self, k, np.asarray(kw[k]))
+        self.quantities = {k: np.asarray(v) for k, v in kw['quantities'].items()}
+        self.temperature = None if kw.get('temperature') is None else {
+            k: np.asarray(v) for k, v in kw['temperature'].items()}
+        self.meta = dict(kw.get('meta') or {})
+
+    @classmethod
+    def from_posteriors(cls, items, teff_star=None, stellar_flux=None, profile_step=2., meta=None):
+        """Cube from ``(MapPosterior, bin)`` pairs (``bin``: dict with ``index``, ``wave``,
+        ``lo``, ``hi``), e.g. a generator: each posterior is summarised and released before
+        the next is read, so only one bin's draws are in memory. ``teff_star`` (K) or
+        ``stellar_flux`` (``f(wave_um)``, proportional to the star's intensity) give
+        brightness temperatures."""
+        bins, med, lo, hi, prof, pp, quant, ndraw = [], [], [], [], [], [], {}, []
+        tem = None if teff_star is None and stellar_flux is None else dict(median=[], lo=[], hi=[], profiles=[])
+        grid = None
+        for mp, b in items:
+            lon_f = mp.lon_profile[0]
+            stride = max(1, int(round(profile_step / (lon_f[1] - lon_f[0]))))
+            if grid is None:
+                grid = (mp.lat, mp.lon, lon_f[::stride])
+            a, m_, c = np.percentile(mp.maps, _PCT, axis=0)
+            lo.append(a), med.append(m_), hi.append(c)
+            pr = mp.lon_profile[1][:, ::stride]
+            prof.append(pr)
+            pp.append(np.asarray(mp.p, float))
+            ndraw.append(len(mp.y))
+            for k, v in mp.quantities.items():
+                quant.setdefault(k, []).append(np.asarray(v, float))
+            if tem is not None:
+                wave = _band(b['lo'], b['hi'])
+                sf = None if stellar_flux is None else np.asarray(stellar_flux(wave), float)
+                T = mp.temperature_maps(wave, teff_star=teff_star, stellar_flux=sf)
+                a, m_, c = np.nanpercentile(T, _PCT, axis=0)
+                tem['lo'].append(a), tem['median'].append(m_), tem['hi'].append(c)
+                del T
+                tem['profiles'].append(brightness_temperature(pr / mp.p[:, None] ** 2, wave, teff_star=teff_star,
+                                                              stellar_flux=sf))
+            bins.append(dict(b))
+            del mp
+        if not bins:
+            raise ValueError('No bins.')
+        nd = max(ndraw)
+
+        def pad(arrs):
+            out = np.full((len(arrs), nd) + np.shape(arrs[0])[1:], np.nan)
+            for i, a in enumerate(arrs):
+                out[i, :len(a)] = a
+            return out
+        return cls(wave=[b['wave'] for b in bins], wave_lo=[b['lo'] for b in bins],
+                   wave_hi=[b['hi'] for b in bins], bins=[b['index'] for b in bins],
+                   lat=grid[0], lon=grid[1], profile_lon=grid[2], median=med, lo=lo, hi=hi,
+                   profiles=pad(prof), p=pad(pp), quantities={k: pad(v) for k, v in quant.items()},
+                   temperature=None if tem is None else dict(
+                       median=tem['median'], lo=tem['lo'], hi=tem['hi'], profiles=pad(tem['profiles'])),
+                   meta=dict(meta or {}, teff_star=teff_star, ndraw=ndraw))
+
+    # ------------------------------------------------------------------
+    def quantity(self, name):
+        """``(wave, median, err_plus, err_minus)`` of a per-draw quantity over the bins."""
+        if name not in self.quantities:
+            raise KeyError(f'{name!r}: one of {sorted(self.quantities)}')
+        a, m, c = np.nanpercentile(self.quantities[name], _PCT, axis=1)
+        return self.wave, m, c - m, m - a
+
+    def longitude_spectrum(self, lon, what='flux'):
+        """``(wave, median, err_plus, err_minus)``: the latitude-averaged map at longitude
+        ``lon`` (degrees east; linear interpolation in the 2-degree profile) in every bin,
+        as flux (stellar-flux units) or brightness temperature (K, ``what='temperature'``)."""
+        if what == 'flux':
+            prof = self.profiles
+        elif what == 'temperature':
+            if self.temperature is None:
+                raise ValueError('No temperatures: make the cube with teff_star or stellar_flux.')
+            prof = self.temperature['profiles']
+        else:
+            raise ValueError("what: 'flux' or 'temperature'.")
+        x = (float(lon) + 180.) % 360. - 180.
+        lonp = np.r_[self.profile_lon, self.profile_lon[0] + 360.]
+        vals = np.concatenate([prof, prof[..., :1]], axis=-1)
+        v = np.apply_along_axis(lambda r: np.interp(x, lonp, r), -1, vals)
+        a, m, c = np.nanpercentile(v, _PCT, axis=1)
+        return self.wave, m, c - m, m - a
+
+    # ------------------------------------------------------------------
+    def save(self, fname):
+        """Write the cube to an ``.npz`` file (:meth:`load` reads it)."""
+        import json
+        arrays = {k: getattr(self, k) for k in self._ARRAYS}
+        arrays.update({f'q__{k}': v for k, v in self.quantities.items()})
+        if self.temperature is not None:
+            arrays.update({f'T__{k}': v for k, v in self.temperature.items()})
+        np.savez_compressed(fname, meta=np.asarray(json.dumps(self.meta, default=str)), **arrays)
+
+    @classmethod
+    def load(cls, fname):
+        import json
+        with np.load(fname) as f:
+            kw = {k: f[k] for k in cls._ARRAYS}
+            kw['quantities'] = {k[3:]: f[k] for k in f.files if k.startswith('q__')}
+            T = {k[3:]: f[k] for k in f.files if k.startswith('T__')}
+            kw['temperature'] = T or None
+            kw['meta'] = json.loads(str(f['meta']))
+        return cls(**kw)
+
+    def __repr__(self):
+        return (f'MapCube({len(self.wave)} bins, {self.wave_lo.min():.3g}-{self.wave_hi.max():.3g} um, '
+                f'{self.lat.size}x{self.lon.size} grid, temperatures {"yes" if self.temperature else "no"})')
 
 
 def map_from_fit(fit, planet='p1', dataset=None, nsamples=2000, step=2., seed=0):

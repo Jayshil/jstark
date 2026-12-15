@@ -680,7 +680,13 @@ class BroadbandFit:
         of the JAX model, once per distinct set of map parameters: map values on a
         ``step``-degree grid are ``matrix @ params``; the coarse matrix keeps every
         ``coarse``-th latitude and longitude of the same grid (a subset: a map negative there
-        is negative on the grid)."""
+        is negative on the grid). Evaluated eagerly also when called while JAX traces a
+        function (``_map_wall`` in a jitted objective), so the grid is a constant."""
+        import jax
+        with jax.ensure_compile_time_eval():
+            return self._positivity_checks_eager(step, coarse)
+
+    def _positivity_checks_eager(self, step, coarse):
         import jax.numpy as jnp
         from .maps import _grid
         m, out, seen = self.jax_model, [], set()
@@ -1600,6 +1606,8 @@ class BroadbandFit:
             tab.meta['lnZ'] = float(lnz)
             tab.meta['lnZerr'] = float(self.results.posteriors.get('lnZerr', np.nan))
         tab.meta['sampler'] = self.sampler
+        if getattr(self.results, 'keep', None) is not None:
+            tab.meta['positive_kept'] = self.results.nkept / self.results.keep.size
         if save:
             tab.write(os.path.join(self.out_folder, 'jstark_summary.ecsv'), overwrite=True)
         return tab

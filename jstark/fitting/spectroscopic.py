@@ -21,7 +21,8 @@ import numpy as np
 from astropy.table import Table
 
 from ..plotting import styled, WIDTH, colorbar
-from .fit import BroadbandFit, _as_list, _per_dataset, jax_sampler_name
+from .fit import BroadbandFit, _as_list, _per_dataset, jax_sampler_name, _JAX_MODEL_OPTIONS
+from .maps import EclipseMap
 from .lightcurve import as_lightcurves, check_name
 from .priors import normalise_priors
 
@@ -164,6 +165,17 @@ class SpectroscopicFit:
         the common mode of its group
         (:meth:`BroadbandFit.channel_common_mode`); ``cm`` may also be
         ``(nint, nchan)``.
+    planet_map : EclipseMap, EigenMap, dict or None
+        Eclipse mapping in every bin (JAX samplers only; see
+        :class:`BroadbandFit`): one map per bin, each bin a copy of this map with its
+        own priors (``fmap_p1``/``eig_p1`` or ``pix_p1``, e.g. per bin through a
+        ``priors`` function and :func:`~jstark.fitting.maps.scale_map_priors`). All
+        bins of an :class:`EigenMap` share one basis, so eigenmap ``k`` is the same
+        pattern at every wavelength: the map's own basis if it has one (e.g.
+        ``planet_map=white_fit.planet_maps['p1']``), else computed once when the run
+        starts from the first bin (whose orbit is normally fixed from the white
+        light) and stored with the run. Per-bin map quantities (``hotspot_lon_p1``,
+        ``fday_p1``, ...) become columns of the :class:`Spectrum`.
     cm_mode : {'divide', 'regressor'}
         ``'divide'``: every channel is divided by the common mode before
         binning; ``'regressor'``: the common mode becomes the linear
@@ -191,7 +203,7 @@ class SpectroscopicFit:
                  min_cover=0.5, linear=None, gp=None, ramp=None, gp_kernel='matern',
                  ld_laws='quadratic', nuisance=None, standardise=True, clip=None,
                  max_nan_frac=0.5, common_mode=None, cm_mode='divide', bin_time=None,
-                 supersample=None, verbose=True):
+                 supersample=None, planet_map=None, verbose=True):
         if not datasets:
             raise ValueError('No datasets given.')
         self.datasets = {}
@@ -222,6 +234,7 @@ class SpectroscopicFit:
         self.options = dict(linear=linear, gp=gp, ramp=ramp, gp_kernel=gp_kernel, ld_laws=ld_laws,
                             nuisance=nuisance, standardise=standardise, clip=clip,
                             max_nan_frac=max_nan_frac, bin_time=bin_time, supersample=supersample)
+        self.planet_maps = BroadbandFit._check_planet_map(planet_map)
         self.edges = make_bins(self.datasets, edges=edges, nbins=nbins, max_nan_frac=max_nan_frac)
         self.bins = self._define_bins()
         if verbose:
@@ -317,10 +330,12 @@ class SpectroscopicFit:
             if isinstance(v, dict) and k != 'nuisance':
                 v = {n: x for n, x in v.items() if n in b['datasets']}
             opts[k] = v
+        # every bin its own copy of the maps (same settings and basis)
+        maps = {k: EclipseMap.from_spec(json.loads(json.dumps(m.spec()))) for k, m in self.planet_maps.items()}
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter('always')
             bb = BroadbandFit(self.bin_lightcurves(i), priors=self.bin_priors(i),
-                              out_folder=b['folder'], verbose=False, **opts)
+                              out_folder=b['folder'], verbose=False, planet_map=maps or None, **opts)
         bb._construction_warnings = sorted({str(x.message) for x in w})
         return bb
 
@@ -353,6 +368,7 @@ class SpectroscopicFit:
                    common_mode=dict(mode=self.cm_mode, datasets=list(self.common_mode))
                    if self.common_mode else None,
                    options={k: v for k, v in self.options.items() if k != 'nuisance'},
+                   planet_map={k: m.spec() for k, m in self.planet_maps.items()},
                    bins=[{k: b[k] for k in ('index', 'lo', 'hi', 'wave', 'datasets', 'cover')}
                          | {'folder': os.path.basename(b['folder'])} for b in self.bins])
         with open(os.path.join(self.out_folder, _BIN_JSON), 'w') as f:
@@ -423,7 +439,10 @@ class SpectroscopicFit:
                 raise ValueError(f'nproc > 1 runs JAX workers on the CPU; on a GPU '
                                  f'({jax.default_backend()}) use nproc=1 and batch (bins in parallel '
                                  'in one compiled program).')
-        idx =[b['index'] for b in self.bins if b['datasets']]
+        if self.planet_maps and not jname:
+            raise ValueError(f'planet_map needs a JAX sampler (blackjax-nuts, numpyro-nuts, blackjax-nss), '
+                             f'not {sampler!r}.')
+        idx = [b['index'] for b in self.bins if b['datasets']]
         if bins is not None:
             bins = [int(i) for i in bins]
             bad = [i for i in bins if not 0 <= i < len(self.bins)]
@@ -433,6 +452,8 @@ class SpectroscopicFit:
             if empty and self.verbose:
                 print(f'Skipping bins without data: {empty}')
             idx = [i for i in bins if i in idx]
+        if self.planet_maps and idx:
+            self._setup_map_basis(idx[0], {k: fit_kwargs[k] for k in _JAX_MODEL_OPTIONS if k in fit_kwargs})
         if nproc > 1:
             if fit_kwargs.pop('nthreads', None):
                 warnings.warn('nthreads is ignored when bins run in parallel (nproc > 1).')
@@ -540,8 +561,72 @@ class SpectroscopicFit:
         self.names = rec['datasets']
         self.bins = [dict(b, folder=os.path.join(out_folder, b['folder'])) for b in rec['bins']]
         self.edges = np.array([[b['lo'], b['hi']] for b in self.bins])
+        self.planet_maps = {k: EclipseMap.from_spec(v) for k, v in (rec.get('planet_map') or {}).items()}
         self.record = rec
         return self
+
+    def _setup_map_basis(self, i, model_opts):
+        """Give every EigenMap without a basis the one stored with this run (same map
+        settings), or compute it once from the fit of bin ``i``."""
+        stored = {}
+        js = os.path.join(self.out_folder, _BIN_JSON)
+        if os.path.isfile(js):
+            with open(js) as f:
+                stored = json.load(f).get('planet_map') or {}
+        todo = []
+        for tag, em in sorted(self.planet_maps.items()):
+            if getattr(em, 'kind', '') != 'eigen' or em.eigenbasis is not None:
+                continue
+            old = stored.get(tag)
+            if old and old.get('basis') and EclipseMap.from_spec(old).spec(fingerprint=True) == em.spec(fingerprint=True):
+                em.set_basis(**old['basis'])
+            else:
+                todo.append(tag)
+        if not todo:
+            return
+        bb = self.bin_fit(i)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            bb._setup_eigenmaps(model_opts)
+        for tag in todo:
+            b = bb.planet_maps[tag].eigenbasis
+            self.planet_maps[tag].set_basis(b['vectors'], b['rms'], b['frac'], reference=b['reference'])
+            if self.verbose:
+                print(f'EigenMap {tag}: basis from bin {i} (shared by all bins); signal fractions '
+                      + ', '.join(f'{f:.3g}' for f in b['frac'][:self.planet_maps[tag].ncomp]), flush=True)
+
+    def map_cube(self, planet='p1', nsamples=2000, step=2., teff_star=None, stellar_flux=None, bins=None,
+                 save=True):
+        """The maps of all finished bins (:class:`~jstark.fitting.maps.MapCube`): median map
+        and 68 % interval, latitude-averaged profiles and hot-spot quantities per bin
+        (``nsamples`` posterior draws each, ``step``-degree grid). ``teff_star`` (K) or
+        ``stellar_flux`` (a function of wavelength in micron, proportional to the star's
+        intensity, e.g. a stellar model interpolated) add brightness temperatures over each
+        bin's band. Saved as ``<out_folder>/map_cube_<planet>.npz`` (``MapCube.load``).
+        Loads one bin at a time."""
+        from .maps import MapCube
+        done = [b for b in self._finished() if bins is None or b['index'] in set(int(i) for i in bins)]
+        if not done:
+            raise ValueError('No finished bins.')
+
+        def items():
+            for b in done:
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore')
+                    bb = BroadbandFit.load(b['folder'])
+                if planet not in (getattr(bb, 'planet_maps', None) or {}):
+                    raise ValueError(f'Bin {b["index"]} has no map of {planet}.')
+                mp = bb.planet_map(planet, nsamples=nsamples, step=step)
+                if self.verbose:
+                    print(f'map cube: bin {b["index"]} ({b["wave"]:.3g} um), {len(mp.y)} draws', flush=True)
+                del bb
+                yield mp, b
+                del mp                          # released before the next bin is loaded
+        cube = MapCube.from_posteriors(items(), teff_star=teff_star, stellar_flux=stellar_flux,
+                                       meta=dict(planet=planet, out_folder=self.out_folder, step=step))
+        if save:
+            cube.save(os.path.join(self.out_folder, f'map_cube_{planet}.npz'))
+        return cube
 
     def bin_result(self, i):
         """The finished :class:`BroadbandFit` of bin ``i`` (loaded from its folder)."""
@@ -560,7 +645,10 @@ class SpectroscopicFit:
         summed channels), ``wave_lo``, ``wave_hi``, ``datasets``, ``lnZ``
         and, for every fitted or derived planet and limb-darkening parameter
         ``x``, the columns ``x``, ``x_errp``, ``x_errm`` (median and 68%
-        interval). Saved as ``<out_folder>/spectrum.ecsv``.
+        interval). With planet maps these include the map weights and the derived
+        map quantities (``fday_p1_ppm``, ``hotspot_lon_p1_deg``, ``map_min_p1_ppm``,
+        ...), and ``positive_kept`` is the fraction of draws kept by
+        ``positive='reject'``. Saved as ``<out_folder>/spectrum.ecsv``.
         """
         rows, params, diag = [], [], []
         for b in self._finished():
@@ -571,7 +659,7 @@ class SpectroscopicFit:
                     vals[r['name']] = (r['median'], r['err_plus'], r['err_minus'])
                     if r['name'] not in params:
                         params.append(r['name'])
-            rows.append((b, vals, s.meta.get('lnZ', np.nan)))
+            rows.append((b, vals, s.meta.get('lnZ', np.nan), s.meta.get('positive_kept', np.nan)))
             fd = os.path.join(b['folder'], 'jstark_diagnostics.ecsv')
             if os.path.isfile(fd):
                 d = Table.read(fd)
@@ -579,10 +667,11 @@ class SpectroscopicFit:
                 d['wave'] = b['wave']
                 d['cover'] = [b['cover'].get(n, np.nan) for n in d['dataset']]
                 diag.append(d)
-        cols = dict(bin=[], wave=[], wave_lo=[], wave_hi=[], datasets=[], lnZ=[])
+        cols = dict(bin=[], wave=[], wave_lo=[], wave_hi=[], datasets=[], lnZ=[], positive_kept=[])
         for p in params:
             cols[p], cols[p + '_errp'], cols[p + '_errm'] = [], [], []
-        for b, vals, lnz in rows:
+        for b, vals, lnz, kept in rows:
+            cols['positive_kept'].append(kept)
             cols['bin'].append(b['index'])
             cols['wave'].append(b['wave'])
             cols['wave_lo'].append(b['lo'])
@@ -594,6 +683,8 @@ class SpectroscopicFit:
                 cols[p].append(v[0])
                 cols[p + '_errp'].append(v[1])
                 cols[p + '_errm'].append(v[2])
+        if not any(np.isfinite(cols['positive_kept'])):
+            del cols['positive_kept']           # no map draws dropped
         spec = Spectrum(cols, names=list(cols))
         spec.meta.update(out_folder=self.out_folder, datasets=self.names,
                          nbins=len(self.bins), finished=len(rows))
